@@ -10,6 +10,8 @@ A small Windows taskbar widget, written in Rust. It sits **on the taskbar itself
 Click the readout on the taskbar to open a panel with every device, a sound mixer
 (output and input devices, per-app volume and per-app output device), and all the settings.
 
+**[⬇ Download the latest version](https://github.com/DEADPOOLpv/Battery-Buddy-Windows/releases/latest)**
+
 | Devices | General | Design |
 |---|---|---|
 | ![Devices tab](docs/panel-devices.png) | ![General tab](docs/panel-general.png) | ![Design tab](docs/panel-design.png) |
@@ -67,6 +69,18 @@ Click the readout on the taskbar to open a panel with every device, a sound mixe
 
 ---
 
+## Download
+
+1. Go to the **[Releases page](https://github.com/DEADPOOLpv/Battery-Buddy-Windows/releases/latest)**.
+2. Under **Assets**, download `BatteryBuddy-vX.Y.Z-windows-x64.exe`.
+3. Run it. There is no installer and no console window. The readout appears on your taskbar.
+
+The program is not code-signed, so Windows SmartScreen may warn you the first time.
+Choose **More info**, then **Run anyway**. Each release also has a `SHA256SUMS.txt` file
+for checking that the download is intact.
+
+To build it yourself instead, see [Build and run](#build-and-run).
+
 ## Requirements
 
 - Windows 10 or 11
@@ -75,8 +89,8 @@ Click the readout on the taskbar to open a panel with every device, a sound mixe
 ## Build and run
 
 ```sh
-git clone https://github.com/DEADPOOLpv/WinTas-BatteryIndi.git
-cd WinTas-BatteryIndi
+git clone https://github.com/DEADPOOLpv/Battery-Buddy-Windows.git
+cd Battery-Buddy-Windows
 cargo build --release
 ```
 
