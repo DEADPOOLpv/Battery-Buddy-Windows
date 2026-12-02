@@ -1,4 +1,4 @@
-# Battery Buddy (WinTas-BatteryIndi)
+# Battery Buddy
 
 A small Windows taskbar widget, written in Rust. It sits **on the taskbar itself** and shows:
 
