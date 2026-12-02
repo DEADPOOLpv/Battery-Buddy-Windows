@@ -5,7 +5,7 @@
 //!   --screenshot <file.png>  open the panel, draw ~120 frames, save a picture and exit
 //!   --show                   open the panel right away
 //!   --demo                   use sample Bluetooth devices (for trying the look)
-//!   --settings / --design    start on the General / Design tab
+//!   --settings / --design / --sound   start on the General / Design / Sound tab
 //!   --dump <file.txt>        write the Bluetooth devices found to a text file and exit
 
 #![windows_subsystem = "windows"]
@@ -64,6 +64,7 @@ fn main() -> eframe::Result<()> {
             "--demo" => demo = true,
             "--settings" => panel::START_TAB.store(1, Ordering::SeqCst),
             "--design" => panel::START_TAB.store(2, Ordering::SeqCst),
+            "--sound" => panel::START_TAB.store(3, Ordering::SeqCst),
             "--expand" => panel::EXPAND_PAIRED.store(true, Ordering::SeqCst),
             "--render-icons" if i + 1 < args.len() => {
                 tray::render_samples(std::path::Path::new(&args[i + 1]));
@@ -98,8 +99,13 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([panel::PANEL_W, panel::PANEL_H])
         .with_decorations(false)
         .with_resizable(false)
-        .with_taskbar(false)
-        .with_always_on_top();
+        .with_taskbar(false);
+    if screenshot.is_some() {
+        // Checks must never steal focus or cover what the person is doing.
+        viewport = viewport.with_active(false).with_window_level(egui::WindowLevel::AlwaysOnBottom);
+    } else {
+        viewport = viewport.with_always_on_top();
+    }
     if screenshot.is_none() {
         // Start out of sight; the tray icon places the panel next to the taskbar when opened.
         viewport = viewport.with_position([tray::PARK_XY as f32, tray::PARK_XY as f32]);

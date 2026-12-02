@@ -28,9 +28,12 @@ const TIMER_POPUP: usize = 2;
 const TIMER_ALERT: usize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-/// Amber accent, as in the original's look.
-pub const ACCENT_DARK: u32 = 0xfbbf24;
-pub const ACCENT_LIGHT: u32 = 0xb45309;
+/// The app's theme colour (#FE5000). On light backgrounds text uses a deeper shade so it stays readable.
+pub const ACCENT_DARK: u32 = 0xfe5000;
+pub const ACCENT_LIGHT: u32 = 0xfe5000;
+pub const ACCENT_TEXT_LIGHT: u32 = 0xc93f00;
+/// White text on the orange theme colour.
+pub const ON_ACCENT: u32 = 0xffffff;
 
 struct Overlay {
     hwnd: HWND,
@@ -105,7 +108,12 @@ fn fill_color(p: u8, low_level: u8, light: bool) -> u32 {
 }
 
 fn gold(light: bool) -> u32 {
-    if light { 0x8a6500 } else { 0xd4a72c }
+    if light { ACCENT_TEXT_LIGHT } else { ACCENT_DARK }
+}
+
+/// Theme colour for text (deeper on light backgrounds).
+pub fn accent_text(light: bool) -> u32 {
+    if light { ACCENT_TEXT_LIGHT } else { ACCENT_DARK }
 }
 
 pub fn kind_glyph(kind: DeviceKind) -> char {
@@ -139,12 +147,12 @@ fn draw_glyph(c: &mut Canvas, kind: DeviceKind, x: i32, y: i32, w: i32, h: i32, 
     }
 }
 
-/// A small "A" key cap: filled amber when Caps Lock is on, an outline when off.
+/// A small "A" key cap: filled orange when Caps Lock is on, an outline when off.
 fn draw_keycap(c: &mut Canvas, x: f32, y: f32, s: f32, on: bool, light: bool, scale: f32) {
     let r = s * 0.24;
     if on {
         c.fill_rrect(x, y, s, s, r, Rgba::hex(accent(light), 1.0));
-        let t = if light { 0xffffff } else { 0x1c1300 };
+        let t = ON_ACCENT;
         c.text("A", x as i32, y as i32, s as i32 + 1, s as i32 + 1, (s * 0.72) as i32, 800, "Segoe UI", Rgba::hex(t, 1.0), false);
     } else {
         c.stroke_rrect(x, y, s, s, r, (1.1 * scale).max(1.0), Rgba::hex(fg(light), 0.5));
@@ -162,9 +170,9 @@ pub fn draw_popup(scale: f32, on: bool, light: bool) -> Canvas {
     let (wf, hf) = (w as f32, h as f32);
     let mut c = Canvas::new(w, h);
     let (bg, border, text, sub) = if light {
-        (0xfbf8f0, 0xd8c9a0, 0x1b1b1b, 0x6b6250)
+        (0xfbf7f4, 0xf0c3a8, 0x1b1b1b, 0x6b5d53)
     } else {
-        (0x19140a, 0x9e883e, 0xf5f0e1, 0xb8ad8f)
+        (0x17110d, 0xb8461a, 0xf6efe9, 0xb5a69b)
     };
     c.fill_rrect(0.0, 0.0, wf, hf, 12.0 * scale, Rgba::hex(bg, 0.97));
     c.stroke_rrect(0.0, 0.0, wf, hf, 12.0 * scale, scale.max(1.0), Rgba::hex(border, 0.9));
@@ -173,7 +181,7 @@ pub fn draw_popup(scale: f32, on: bool, light: bool) -> Canvas {
     let ky = (hf - k) * 0.5;
     if on {
         c.fill_rrect(kx, ky, k, k, 9.0 * scale, Rgba::hex(accent(light), 1.0));
-        let ktext = if light { 0xffffff } else { 0x1c1300 };
+        let ktext = ON_ACCENT;
         c.text("A", kx as i32, ky as i32, k as i32, k as i32, (28.0 * scale) as i32, 800, "Segoe UI", Rgba::hex(ktext, 1.0), false);
     } else {
         c.stroke_rrect(kx, ky, k, k, 9.0 * scale, (1.5 * scale).max(1.0), Rgba::hex(text, 0.45));
@@ -200,7 +208,7 @@ pub fn draw_badge(scale: f32, light: bool) -> Canvas {
     let sf = s as f32;
     let mut c = Canvas::new(s, s);
     c.fill_rrect(0.0, 0.0, sf, sf, 10.0 * scale, Rgba::hex(accent(light), 0.92));
-    let ktext = if light { 0xffffff } else { 0x1c1300 };
+    let ktext = ON_ACCENT;
     c.text("A", 0, (-2.0 * scale) as i32, s, s, (24.0 * scale) as i32, 800, "Segoe UI", Rgba::hex(ktext, 1.0), false);
     c.fill_rrect(sf * 0.3, sf * 0.78, sf * 0.4, (2.5 * scale).max(1.5), 1.5 * scale, Rgba::hex(ktext, 0.85));
     c
@@ -400,7 +408,7 @@ pub fn draw_strip(items: &[StripItem], height: i32, sc: f32, low_level: u8, hove
             StripItem::Device { kind, pct } => {
                 draw_glyph(&mut c, *kind, x, 0, glyph_w, height, glyph_px, Rgba::hex(gold(light), 1.0));
                 x += glyph_w + gap;
-                c.battery(x as f32, cy - batt_h / 2.0, batt_w, batt_h, Some(*pct), Rgba::hex(0xd6cba0, 0.95).min_light(light), Rgba::hex(fill_color(*pct, low_level, light), 1.0), sc);
+                c.battery(x as f32, cy - batt_h / 2.0, batt_w, batt_h, Some(*pct), Rgba::hex(0xd9cdc4, 0.95).min_light(light), Rgba::hex(fill_color(*pct, low_level, light), 1.0), sc);
                 x += batt_w.ceil() as i32 + gap;
                 c.text(&label(it), x, 0, text_ws[i], height, text_px, 400, "Segoe UI", Rgba::hex(pct_color(*pct, low_level, light), 1.0), true);
                 x += text_ws[i];
@@ -546,15 +554,15 @@ pub fn draw_card(rows: &[CardRow], scale: f32, warn: bool, light: bool) -> Canva
     let h = row_h * rows.len().max(1) as i32 + (8.0 * sc) as i32;
     let mut c = Canvas::new(w, h);
     let (bg, border) = match (warn, light) {
-        (true, false) => (Rgba::hex(0x252012, 0.97), Rgba::hex(0x9e883e, 1.0)),
-        (true, true) => (Rgba::hex(0xfff8e1, 0.98), Rgba::hex(0xd8b45a, 1.0)),
-        (false, false) => (Rgba::hex(0x19140a, 0.97), Rgba::hex(0x5c4b1f, 1.0)),
-        (false, true) => (Rgba::hex(0xfbf8f0, 0.98), Rgba::hex(0xd8c9a0, 1.0)),
+        (true, false) => (Rgba::hex(0x24170f, 0.97), Rgba::hex(0xfe5000, 1.0)),
+        (true, true) => (Rgba::hex(0xfff1e8, 0.98), Rgba::hex(0xfe5000, 1.0)),
+        (false, false) => (Rgba::hex(0x17110d, 0.97), Rgba::hex(0x5a3420, 1.0)),
+        (false, true) => (Rgba::hex(0xfbf7f4, 0.98), Rgba::hex(0xecd3c3, 1.0)),
     };
     let r = 8.0 * sc;
     c.fill_rrect(0.0, 0.0, w as f32, h as f32, r, bg);
     c.stroke_rrect(0.0, 0.0, w as f32, h as f32, r, (1.5 * sc).max(1.0), border);
-    let sub_col = if light { 0x6b6250 } else { 0xd6d0c0 };
+    let sub_col = if light { 0x6b5d53 } else { 0xd9cdc4 };
     for (i, row) in rows.iter().enumerate() {
         let top = (4.0 * sc) as i32 + row_h * i as i32;
         let gx = (12.0 * sc) as i32;
@@ -596,7 +604,7 @@ fn show_card(t: &mut Tray, only: Option<&BtDevice>) {
         if rows.is_empty() {
             rows.push(CardRow {
                 icon: CardIcon::Device(DeviceKind::Other),
-                icon_color: if light { 0x6b6250 } else { 0xb8ad8f },
+                icon_color: if light { 0x6b5d53 } else { 0xb5a69b },
                 title: "No devices connected".into(),
                 lead: None,
                 rest: "Click to open Battery Buddy".into(),
@@ -607,7 +615,7 @@ fn show_card(t: &mut Tray, only: Option<&BtDevice>) {
                 icon: CardIcon::Keycap(caps_on),
                 icon_color: 0,
                 title: "Caps Lock".into(),
-                lead: caps_on.then(|| ("On".to_string(), accent(light))),
+                lead: caps_on.then(|| ("On".to_string(), accent_text(light))),
                 rest: if caps_on { " \u{00B7} typing in capitals".into() } else { "Off".into() },
             });
         }

@@ -7,8 +7,8 @@ A small Windows taskbar widget, written in Rust. It sits **on the taskbar itself
 - a **Caps Lock indicator**: a light on the taskbar, an on-screen popup when Caps Lock
   changes, and an optional badge that stays in a screen corner while it is on.
 
-Click the readout on the taskbar to open a panel with every device, the sound output
-picker, volume, and all the settings.
+Click the readout on the taskbar to open a panel with every device, a sound mixer
+(output and input devices, per-app volume and per-app output device), and all the settings.
 
 | Devices | General | Design |
 |---|---|---|
@@ -49,11 +49,18 @@ picker, volume, and all the settings.
 - **Corner badge**: a small "A" that stays in a chosen screen corner while Caps Lock is on.
 
 ### Sound
-- Pick the default output device and change the master volume from the panel.
+- **Devices tab**: the current output device (click to switch) and the master volume.
+- **Sound tab**:
+  - **Output device**: every speaker/headphone output, click one to make it the default, plus its volume and mute.
+  - **Input device**: every microphone, click one to make it the default, plus its level and mute.
+  - **App mixer**: every app that is using sound, with its icon, a *Playing* marker, its own
+    volume and mute, and a menu to send that app to a different output device (or back
+    to the Windows default). Some apps switch only after you pause and play again.
+- The mouse wheel does not change the volume; it scrolls the panel.
 
 ### Other
 - Optional **Start with Windows**.
-- Follows the Windows light/dark theme.
+- Orange theme (#FE5000) that follows the Windows light/dark setting.
 - Single instance: starting it again just opens the panel of the copy already running.
 - Light on resources: when the panel is closed it is parked off-screen and redrawn only
   every 5 seconds (about 0.01–0.04% CPU when measured).
@@ -90,7 +97,8 @@ To have it start automatically, turn on **Start with Windows** in the General ta
 
 ### Panel tabs
 - **Devices**: connected and disconnected devices with battery level and charging state,
-  sound output picker, volume slider, and the Caps Lock status with quick toggles.
+  the current output device with a quick switcher, volume slider, and the Caps Lock status with quick toggles.
+- **Sound**: output devices, input devices, and the per-app mixer (volume, mute and output device for each app).
 - **General**: low-battery warning and level, how often batteries are checked,
   Caps Lock popup and badge options, Start with Windows, links to Windows Sound and
   Bluetooth settings, and Exit.
@@ -104,6 +112,7 @@ To have it start automatically, turn on **Start with Windows** in the General ta
 | `--show` | Open the panel right away |
 | `--settings` | Start on the General tab |
 | `--design` | Start on the Design tab |
+| `--sound` | Start on the Sound tab |
 | `--demo` | Use sample devices (to try the look without real hardware) |
 | `--screenshot <file.png>` | Draw the panel, save it as a PNG and exit |
 | `--dump <file.txt>` | Write every device found to a text file and exit (for troubleshooting) |
@@ -156,11 +165,11 @@ To reset everything, close the app and delete the `%APPDATA%\BatteryBuddy` folde
 |---|---|
 | `src/main.rs` | Entry point, command-line options, single-instance check |
 | `src/tray.rs` | Taskbar readout, hover card, right-click menu, Caps Lock popup/badge, low-battery alerts (Win32 thread) |
-| `src/panel.rs` | The panel window and its three tabs (egui) |
+| `src/panel.rs` | The panel window and its four tabs (egui) |
 | `src/bluetooth.rs` | Paired Bluetooth devices and their Windows-reported battery levels |
 | `src/razer.rs` | Razer HyperSpeed receiver battery over HID |
 | `src/gamepad.rs` | PlayStation controller battery over HID |
-| `src/audio.rs` | Output devices, volume, switching the default output |
+| `src/audio.rs` | Output and input devices, volume, switching the default device, per-app volume and per-app output device |
 | `src/settings.rs` | Settings file, Start with Windows, theme detection |
 | `src/shared.rs` | State shared between the UI thread, the taskbar thread and the battery poller |
 | `src/canvas.rs` | Small software painter for the taskbar readout and popups |

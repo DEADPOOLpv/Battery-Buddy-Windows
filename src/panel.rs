@@ -1,9 +1,12 @@
-//! The panel that opens from the taskbar readout. Three tabs, like the original:
+//! The panel that opens from the taskbar readout. Four tabs:
 //! - Devices: connected and disconnected devices with battery (last level remembered),
-//!   plus the sound output picker, volume and Caps Lock status,
+//!   plus a compact output picker, volume and Caps Lock status,
+//! - Sound: output and input devices with their levels, and the per-app mixer
+//!   (volume, mute and output device for each app),
 //! - General: battery warnings, Caps Lock popup/badge, start with Windows,
 //! - Design: which screen's taskbar the readout sits on, where, and what it shows.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -15,19 +18,19 @@ use egui::{
     Margin, Rect, Response, Sense, Stroke, StrokeKind, Ui,
 };
 
-use crate::audio::{Audio, OutputDevice};
+use crate::audio::{self, AppSession, Audio, Flow, OutputDevice};
 use crate::bluetooth::{BtDevice, DeviceKind};
 use crate::settings::{self, Corner, PopupPos, Settings, StripPos};
 use crate::shared::{self, shared};
 use crate::tray::{self, ScreenChoice};
 
-/// Test switches for screenshots: 1 = start on General, 2 = start on Design.
+/// Test switches for screenshots: 1 = General, 2 = Design, 3 = Sound.
 pub static START_TAB: AtomicU8 = AtomicU8::new(0);
 /// Kept for the `--expand` switch; disconnected devices are listed by default now.
 pub static EXPAND_PAIRED: AtomicBool = AtomicBool::new(true);
 
 pub const PANEL_W: f32 = 440.0;
-pub const PANEL_H: f32 = 620.0;
+pub const PANEL_H: f32 = 660.0;
 
 // Segoe Fluent Icons / Segoe MDL2 Assets code points
 const IC_BLUETOOTH: char = '\u{E702}';
@@ -46,6 +49,9 @@ const IC_CHECK: char = '\u{E73E}';
 const IC_CLOSE: char = '\u{E8BB}';
 const IC_CHEVRON_RIGHT: char = '\u{E76C}';
 const IC_CHEVRON_DOWN: char = '\u{E70D}';
+const IC_CHEVRON_UP: char = '\u{E70E}';
+const IC_MIC: char = '\u{E720}';
+const IC_MIC_OFF: char = '\u{EC54}';
 
 #[derive(Clone, Copy)]
 struct Pal {
@@ -58,6 +64,7 @@ struct Pal {
     text: Color32,
     sub: Color32,
     accent: Color32,
+    accent_text: Color32,
     on_accent: Color32,
     track: Color32,
     frame: Color32,
@@ -74,39 +81,41 @@ impl Pal {
     fn new(light: bool) -> Self {
         if light {
             Pal {
-                bg: hex(0xfbf8f0),
+                bg: hex(0xfbf7f4),
                 card: hex(0xffffff),
-                card_border: hex(0xe6dcc0),
-                tile: hex(0xfbefc9),
-                tile_off: hex(0xf1ead8),
-                hover: hex(0xf5eedc),
+                card_border: hex(0xecdcd0),
+                tile: hex(0xffe3d3),
+                tile_off: hex(0xf2ebe5),
+                hover: hex(0xf7ece5),
                 text: hex(0x1b1b1b),
-                sub: hex(0x6b6250),
+                sub: hex(0x6b5d53),
                 accent: hex(tray::ACCENT_LIGHT),
-                on_accent: Color32::WHITE,
-                track: hex(0xe6dcc0),
-                frame: hex(0xd8b45a),
-                tab_active: hex(0xfbefc9),
-                batt: hex(0x6b6250),
-                batt_off: hex(0xb8ad8f),
+                accent_text: hex(tray::ACCENT_TEXT_LIGHT),
+                on_accent: hex(tray::ON_ACCENT),
+                track: hex(0xecdcd0),
+                frame: hex(0xf0a77d),
+                tab_active: hex(0xffe6d8),
+                batt: hex(0x6b5d53),
+                batt_off: hex(0xbcaea4),
             }
         } else {
             Pal {
-                bg: hex(0x19140a),
-                card: hex(0x252012),
-                card_border: hex(0x3b321d),
-                tile: hex(0x413515),
-                tile_off: hex(0x302b1a),
-                hover: hex(0x322a17),
-                text: hex(0xf5f0e1),
-                sub: hex(0xb8ad8f),
+                bg: hex(0x15110f),
+                card: hex(0x221a16),
+                card_border: hex(0x3a2b22),
+                tile: hex(0x40210f),
+                tile_off: hex(0x2c231e),
+                hover: hex(0x30251f),
+                text: hex(0xf6efe9),
+                sub: hex(0xb5a69b),
                 accent: hex(tray::ACCENT_DARK),
-                on_accent: hex(0x1c1300),
-                track: hex(0x3b321d),
-                frame: hex(0x9e883e),
-                tab_active: hex(0x4b3c15),
-                batt: hex(0xd6cba0),
-                batt_off: hex(0x938664),
+                accent_text: hex(tray::ACCENT_DARK),
+                on_accent: hex(tray::ON_ACCENT),
+                track: hex(0x3d2e25),
+                frame: hex(0xa8431a),
+                tab_active: hex(0x4a230f),
+                batt: hex(0xd9cdc4),
+                batt_off: hex(0x8f8077),
             }
         }
     }
@@ -115,6 +124,7 @@ impl Pal {
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Devices,
+    Sound,
     General,
     Design,
 }
@@ -130,6 +140,16 @@ pub struct PanelApp {
     default_out: Option<String>,
     volume: f32,
     muted: bool,
+    inputs: Vec<OutputDevice>,
+    default_in: Option<String>,
+    in_volume: f32,
+    in_muted: bool,
+    apps: Vec<AppSession>,
+    last_apps_poll: Option<Instant>,
+    app_icons: HashMap<String, Option<egui::TextureHandle>>,
+    expanded_app: Option<String>,
+    out_picker_open: bool,
+    can_route: bool,
     last_vol_poll: Option<Instant>,
     last_list_poll: Option<Instant>,
     tab: Tab,
@@ -263,11 +283,22 @@ impl PanelApp {
             default_out: None,
             volume: 0.0,
             muted: false,
+            inputs: Vec::new(),
+            default_in: None,
+            in_volume: 0.0,
+            in_muted: false,
+            apps: Vec::new(),
+            last_apps_poll: None,
+            app_icons: HashMap::new(),
+            expanded_app: None,
+            out_picker_open: false,
+            can_route: false,
             last_vol_poll: None,
             last_list_poll: None,
             tab: match START_TAB.load(Ordering::SeqCst) {
                 1 => Tab::General,
                 2 => Tab::Design,
+                3 => Tab::Sound,
                 _ => Tab::Devices,
             },
             autostart: settings::autostart_enabled(),
@@ -280,26 +311,43 @@ impl PanelApp {
             screens: Vec::new(),
             screens_at: None,
         };
+        app.can_route = app.audio.can_route_apps();
         app.poll_audio(true);
         app
     }
 
     fn poll_audio(&mut self, force_list: bool) {
         let now = Instant::now();
+        let sound_tab = self.tab == Tab::Sound;
         if force_list || self.last_list_poll.map_or(true, |t| now - t > Duration::from_secs(2)) {
-            let (list, def) = self.audio.outputs();
+            let (list, def) = self.audio.devices(Flow::Output);
             self.outputs = list;
             self.default_out = def;
+            let (list, def) = self.audio.devices(Flow::Input);
+            self.inputs = list;
+            self.default_in = def;
             self.last_list_poll = Some(now);
         }
         if force_list || self.last_vol_poll.map_or(true, |t| now - t > Duration::from_millis(250)) {
             if let Some(id) = self.default_out.clone() {
-                if let Some((v, m)) = self.audio.volume(&id) {
+                if let Some((v, m)) = self.audio.level(Flow::Output, &id) {
                     self.volume = v;
                     self.muted = m;
                 }
             }
+            if sound_tab {
+                if let Some(id) = self.default_in.clone() {
+                    if let Some((v, m)) = self.audio.level(Flow::Input, &id) {
+                        self.in_volume = v;
+                        self.in_muted = m;
+                    }
+                }
+            }
             self.last_vol_poll = Some(now);
+        }
+        if sound_tab && (force_list || self.last_apps_poll.map_or(true, |t| now - t > Duration::from_millis(1000))) {
+            self.apps = self.audio.sessions();
+            self.last_apps_poll = Some(now);
         }
     }
 
@@ -376,8 +424,8 @@ impl PanelApp {
             let (rect, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
             ui.painter().rect_filled(rect, 8.0, pal.card);
             ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0_f32, pal.card_border), StrokeKind::Inside);
-            let tabs = [(Tab::Devices, "Devices"), (Tab::General, "General"), (Tab::Design, "Design")];
-            let seg = (rect.width() - 6.0) / 3.0;
+            let tabs = [(Tab::Devices, "Devices"), (Tab::Sound, "Sound"), (Tab::General, "General"), (Tab::Design, "Design")];
+            let seg = (rect.width() - 6.0) / tabs.len() as f32;
             for (i, (tab, label)) in tabs.iter().enumerate() {
                 let r = Rect::from_min_size(pos2(rect.left() + 3.0 + seg * i as f32, rect.top() + 3.0), vec2(seg, rect.height() - 6.0));
                 let resp = ui.interact(r, ui.id().with(("tab", i)), Sense::click());
@@ -389,9 +437,10 @@ impl PanelApp {
                     ui.painter().rect_filled(r, 6.0, pal.hover);
                 }
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, *label, regular(13.0), if active { pal.text } else { pal.text.gamma_multiply(0.85) });
-                if resp.clicked() {
+                if resp.clicked() && self.tab != *tab {
                     self.tab = *tab;
                     self.autostart = settings::autostart_enabled();
+                    self.poll_audio(true);
                 }
             }
         });
@@ -411,7 +460,7 @@ impl PanelApp {
         let tile = Rect::from_min_size(pos2(rect.left() + 12.0, rect.center().y - 18.0), vec2(36.0, 36.0));
         p.rect_filled(tile, 8.0, if d.connected { pal.tile } else { pal.tile_off });
         let (cp, fb) = kind_icon(d.kind);
-        p.text(tile.center(), Align2::CENTER_CENTER, self.icon(cp, fb), icon_font(17.0), if d.connected { pal.accent } else { pal.sub });
+        p.text(tile.center(), Align2::CENTER_CENTER, self.icon(cp, fb), icon_font(17.0), if d.connected { pal.accent_text } else { pal.sub });
 
         let tx = tile.right() + 14.0;
         let name = one_line(ui, &d.name, regular(14.0), pal.text, rect.right() - tx - 110.0);
@@ -493,11 +542,37 @@ impl PanelApp {
         }
     }
 
-    fn output_row(&mut self, ui: &mut Ui, dev: &OutputDevice, devices: &[BtDevice]) {
+    // ---------------------------------------------------------------- sound (shared pieces)
+
+    fn connected_bt(dev: &OutputDevice, devices: &[BtDevice]) -> Option<BtDevice> {
+        let lower = dev.name.to_lowercase();
+        devices.iter().find(|d| d.connected && !d.name.is_empty() && lower.contains(&d.name.to_lowercase())).cloned()
+    }
+
+    fn output_glyph(dev: &OutputDevice, devices: &[BtDevice]) -> char {
+        let lower = dev.name.to_lowercase();
+        let bt = Self::connected_bt(dev, devices);
+        let headset = lower.contains("head") || lower.contains("buds") || lower.contains("hands-free") || bt.is_some_and(|d| d.kind == DeviceKind::Headphones);
+        if headset { IC_HEADPHONE } else { IC_SPEAKERS }
+    }
+
+    fn vol_glyph(muted: bool, v: f32) -> char {
+        if muted || v <= 0.001 {
+            IC_MUTE
+        } else if v < 0.34 {
+            IC_VOL1
+        } else if v < 0.67 {
+            IC_VOL2
+        } else {
+            IC_VOL3
+        }
+    }
+
+    /// One selectable device row. Returns true when a device that isn't selected was clicked.
+    fn device_row(&self, ui: &mut Ui, label: &str, hover: &str, selected: bool, glyph: char, battery: Option<u8>) -> bool {
         let pal = self.pal;
         let w = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::click());
-        let selected = self.default_out.as_deref() == Some(dev.id.as_str());
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 36.0), Sense::click());
         let p = ui.painter();
         if selected {
             p.rect_filled(rect, 6.0, pal.tile_off);
@@ -506,105 +581,371 @@ impl PanelApp {
         } else if resp.hovered() {
             p.rect_filled(rect, 6.0, pal.hover);
         }
-        let lower = dev.name.to_lowercase();
-        let bt = devices.iter().find(|d| d.connected && lower.contains(&d.name.to_lowercase()));
-        let headset = lower.contains("head") || lower.contains("buds") || lower.contains("hands-free") || bt.is_some_and(|d| d.kind == DeviceKind::Headphones);
-        let glyph = if headset { IC_HEADPHONE } else { IC_SPEAKERS };
-        p.text(pos2(rect.left() + 22.0, rect.center().y), Align2::CENTER_CENTER, self.icon(glyph, "~"), icon_font(15.0), if selected { pal.accent } else { pal.sub });
-        let right = if bt.and_then(|d| d.battery).is_some() { 84.0 } else { 36.0 };
-        let name = one_line(ui, &dev.name, regular(13.5), pal.text, rect.width() - 44.0 - right);
+        p.text(pos2(rect.left() + 22.0, rect.center().y), Align2::CENTER_CENTER, self.icon(glyph, "~"), icon_font(15.0), if selected { pal.accent_text } else { pal.sub });
+        let right = if battery.is_some() { 84.0 } else { 36.0 };
+        let name = one_line(ui, label, regular(13.5), pal.text, rect.width() - 44.0 - right);
         let ny = rect.center().y - name.size().y / 2.0;
         p.galley(pos2(rect.left() + 42.0, ny), name, pal.text);
         if selected {
-            p.text(pos2(rect.right() - 14.0, rect.center().y), Align2::RIGHT_CENTER, self.icon(IC_CHECK, "*"), icon_font(13.0), pal.accent);
+            p.text(pos2(rect.right() - 14.0, rect.center().y), Align2::RIGHT_CENTER, self.icon(IC_CHECK, "*"), icon_font(13.0), pal.accent_text);
         }
-        if let Some(b) = bt.and_then(|d| d.battery) {
+        if let Some(b) = battery {
             p.text(pos2(rect.right() - 36.0, rect.center().y), Align2::RIGHT_CENTER, format!("{b}%"), regular(12.0), hex(tray::level_color(b)));
         }
-        if resp.clicked() && !selected {
-            if self.audio.set_default(&dev.id) {
-                self.default_out = Some(dev.id.clone());
-            }
-            self.poll_audio(true);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        resp.on_hover_text(&dev.name);
+        let clicked = resp.clicked() && !selected;
+        resp.on_hover_text(hover);
+        clicked
     }
+
+    /// Mute button, slider and number. Returns (mute clicked, new level 0..1).
+    /// The mouse wheel never changes the level (it scrolls the panel instead).
+    fn level_row(&self, ui: &mut Ui, glyph: char, hint: &str, muted: bool, value: f32, enabled: bool) -> (bool, Option<f32>) {
+        let pal = self.pal;
+        let mut toggled = false;
+        let mut new_value = None;
+        ui.horizontal(|ui| {
+            ui.set_height(34.0);
+            if self.icon_button(ui, glyph, "V", hint).clicked() && enabled {
+                toggled = true;
+            }
+            let mut v = (value * 100.0).round();
+            ui.spacing_mut().slider_width = (ui.available_width() - 48.0).max(40.0);
+            let vis = ui.visuals_mut();
+            vis.selection.bg_fill = if muted { pal.sub } else { pal.accent };
+            vis.widgets.inactive.bg_fill = pal.track;
+            vis.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.accent);
+            vis.widgets.hovered.bg_fill = pal.accent;
+            vis.widgets.active.bg_fill = pal.accent;
+            let resp = ui.add_enabled(enabled, egui::Slider::new(&mut v, 0.0..=100.0).show_value(false).trailing_fill(true));
+            if resp.changed() {
+                new_value = Some(v / 100.0);
+            }
+            let shown = new_value.unwrap_or(value);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(format!("{}", (shown * 100.0).round() as i32)).font(semibold(14.0)).color(if muted { pal.sub } else { pal.text }));
+            });
+        });
+        (toggled, new_value)
+    }
+
+    fn separator(&self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        let r = ui.available_rect_before_wrap();
+        ui.painter().hline(r.x_range().shrink(6.0), r.top(), Stroke::new(1.0_f32, self.pal.card_border));
+        ui.add_space(6.0);
+    }
+
+    fn pick_default(&mut self, id: &str) {
+        self.audio.set_default(id);
+        self.poll_audio(true);
+    }
+
+    fn master_row(&mut self, ui: &mut Ui) {
+        let hint = if self.muted { "Unmute" } else { "Mute" };
+        let (toggle, v) = self.level_row(ui, Self::vol_glyph(self.muted, self.volume), hint, self.muted, self.volume, self.default_out.is_some());
+        if let Some(id) = self.default_out.clone() {
+            if toggle {
+                self.muted = !self.muted;
+                self.audio.set_device_mute(Flow::Output, &id, self.muted);
+            }
+            if let Some(v) = v {
+                self.volume = v;
+                self.muted = false;
+                self.audio.set_level(Flow::Output, &id, v);
+                self.last_vol_poll = Some(Instant::now());
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- devices tab: compact sound card
 
     fn sound_section(&mut self, ui: &mut Ui) {
         let pal = self.pal;
-        self.caption(ui, "SOUND OUTPUT");
+        self.caption(ui, "SOUND");
         let devices = shared().devices.lock().unwrap().clone();
+        let outputs = self.outputs.clone();
+        let current = outputs.iter().find(|o| Some(&o.id) == self.default_out.as_ref()).cloned();
+        self.card_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            // Current output; click to choose another.
+            let w = ui.available_width();
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, 46.0), Sense::click());
+            let p = ui.painter();
+            if resp.hovered() || self.out_picker_open {
+                p.rect_filled(rect, 6.0, pal.hover);
+            }
+            let glyph = current.as_ref().map_or(IC_SPEAKERS, |c| Self::output_glyph(c, &devices));
+            p.text(pos2(rect.left() + 22.0, rect.center().y), Align2::CENTER_CENTER, self.icon(glyph, "~"), icon_font(16.0), pal.accent_text);
+            p.text(pos2(rect.left() + 42.0, rect.top() + 7.0), Align2::LEFT_TOP, "Output", regular(11.5), pal.sub);
+            let name = current.as_ref().map_or("No output device".to_string(), |c| c.name.clone());
+            let g = one_line(ui, &name, regular(13.5), pal.text, rect.width() - 80.0);
+            p.galley(pos2(rect.left() + 42.0, rect.top() + 23.0), g, pal.text);
+            let chev = if self.out_picker_open { IC_CHEVRON_UP } else { IC_CHEVRON_DOWN };
+            p.text(pos2(rect.right() - 16.0, rect.center().y), Align2::RIGHT_CENTER, self.icon(chev, "v"), icon_font(11.0), pal.text);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.clicked() {
+                self.out_picker_open = !self.out_picker_open;
+            }
+            if self.out_picker_open {
+                ui.add_space(2.0);
+                if outputs.is_empty() {
+                    ui.label(egui::RichText::new("   No output devices found").font(regular(13.0)).color(pal.sub));
+                }
+                for dev in &outputs {
+                    let selected = self.default_out.as_deref() == Some(dev.id.as_str());
+                    let batt = Self::connected_bt(dev, &devices).and_then(|d| d.battery);
+                    if self.device_row(ui, &dev.name, &dev.name, selected, Self::output_glyph(dev, &devices), batt) {
+                        self.pick_default(&dev.id);
+                        self.out_picker_open = false;
+                    }
+                }
+            }
+            self.separator(ui);
+            self.master_row(ui);
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                if link(ui, pal, "Mixer, inputs and app sound \u{203A}").clicked() {
+                    self.tab = Tab::Sound;
+                    self.poll_audio(true);
+                }
+            });
+            ui.add_space(4.0);
+        });
+    }
+
+    // ---------------------------------------------------------------- sound tab
+
+    fn app_texture(&mut self, ctx: &egui::Context, app: &AppSession) -> Option<egui::TextureHandle> {
+        if let Some(t) = self.app_icons.get(&app.key) {
+            return t.clone();
+        }
+        let tex = app.exe.as_deref().and_then(|exe| audio::app_icon(exe, 48)).map(|(w, h, px)| {
+            ctx.load_texture(format!("app-icon-{}", app.key), egui::ColorImage::from_rgba_unmultiplied([w, h], &px), egui::TextureOptions::LINEAR)
+        });
+        self.app_icons.insert(app.key.clone(), tex.clone());
+        tex
+    }
+
+    fn device_name(&self, id: &str) -> Option<String> {
+        self.outputs.iter().find(|o| o.id == id).map(|o| o.name.clone())
+    }
+
+    fn app_row(&mut self, ui: &mut Ui, app: &AppSession, devices: &[BtDevice]) {
+        let pal = self.pal;
+        let tex = self.app_texture(ui.ctx(), app);
+        let expanded = self.expanded_app.as_deref() == Some(app.key.as_str());
+        let w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+        let icon_rect = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 14.0), vec2(28.0, 28.0));
+        match &tex {
+            Some(t) => {
+                ui.painter().image(t.id(), icon_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            None => {
+                ui.painter().rect_filled(icon_rect, 7.0, pal.tile);
+                if app.system {
+                    ui.painter().text(icon_rect.center(), Align2::CENTER_CENTER, self.icon(IC_SPEAKERS, "S"), icon_font(14.0), pal.accent_text);
+                } else {
+                    let letter: String = app.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+                    ui.painter().text(icon_rect.center(), Align2::CENTER_CENTER, letter, semibold(15.0), pal.accent_text);
+                }
+            }
+        }
+
+        // Output chooser chip on the right (not for system sounds).
+        let routable = self.can_route && !app.system;
+        let mut chip_w = 0.0;
+        if routable {
+            let label = match &app.routed_to {
+                Some(id) => self.device_name(id).unwrap_or_else(|| "Unavailable device".into()),
+                None => "Default output".into(),
+            };
+            let g = one_line(ui, &label, regular(12.0), pal.text, 132.0);
+            chip_w = g.size().x + 34.0;
+            let chip = Rect::from_min_size(pos2(rect.right() - chip_w - 4.0, rect.center().y - 13.0), vec2(chip_w, 26.0));
+            let resp = ui.interact(chip, ui.id().with(("route", &app.key)), Sense::click());
+            let radius = CornerRadius::same(13);
+            let active = expanded || app.routed_to.is_some();
+            ui.painter().rect_filled(chip, radius, if expanded { pal.tab_active } else if resp.hovered() { pal.hover } else { pal.card });
+            ui.painter().rect_stroke(chip, radius, Stroke::new(1.0_f32, if active { pal.accent } else { pal.card_border }), StrokeKind::Inside);
+            ui.painter().galley(pos2(chip.left() + 11.0, chip.center().y - g.size().y / 2.0), g, pal.text);
+            let chev = if expanded { IC_CHEVRON_UP } else { IC_CHEVRON_DOWN };
+            ui.painter().text(pos2(chip.right() - 10.0, chip.center().y), Align2::RIGHT_CENTER, self.icon(chev, "v"), icon_font(9.0), pal.text);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if resp.on_hover_text("Choose which output this app plays on").clicked() {
+                self.expanded_app = if expanded { None } else { Some(app.key.clone()) };
+            }
+        }
+
+        let tx = icon_rect.right() + 10.0;
+        let avail = rect.right() - tx - chip_w - 12.0;
+        let name = one_line(ui, &app.name, semibold(13.5), pal.text, avail);
+        ui.painter().galley(pos2(tx, rect.top() + 3.0), name, pal.text);
+        let (state, col) = if app.muted {
+            ("Muted", pal.sub)
+        } else if app.playing {
+            ("Playing", pal.accent_text)
+        } else {
+            ("Quiet", pal.sub)
+        };
+        if app.playing && !app.muted {
+            ui.painter().circle_filled(pos2(tx + 3.0, rect.top() + 29.0), 3.0, pal.accent);
+            ui.painter().text(pos2(tx + 10.0, rect.top() + 29.0), Align2::LEFT_CENTER, state, regular(11.5), col);
+        } else {
+            ui.painter().text(pos2(tx, rect.top() + 29.0), Align2::LEFT_CENTER, state, regular(11.5), col);
+        }
+
+        let hint = if app.muted { "Unmute this app" } else { "Mute this app" };
+        let (toggle, v) = ui.push_id(("level", &app.key), |ui| self.level_row(ui, Self::vol_glyph(app.muted, app.volume), hint, app.muted, app.volume, true)).inner;
+        if toggle {
+            self.audio.set_app_mute(&app.key, !app.muted);
+            self.last_apps_poll = None;
+        }
+        if let Some(v) = v {
+            self.audio.set_app_volume(&app.key, v);
+            if let Some(a) = self.apps.iter_mut().find(|a| a.key == app.key) {
+                a.volume = v;
+                a.muted = false;
+            }
+            self.last_apps_poll = Some(Instant::now());
+        }
+
+        if expanded && routable {
+            let outputs = self.outputs.clone();
+            let default_name = self.default_out.as_deref().and_then(|id| self.device_name(id)).unwrap_or_else(|| "none".into());
+            egui::Frame::new().inner_margin(Margin { left: 30, right: 0, top: 2, bottom: 4 }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let follow = format!("Default output ({default_name})");
+                if self.device_row(ui, &follow, "Follow the Windows default output", app.routed_to.is_none(), IC_SPEAKERS, None) {
+                    self.audio.route_app(&app.pids, None);
+                    self.expanded_app = None;
+                    self.last_apps_poll = None;
+                }
+                for dev in &outputs {
+                    let selected = app.routed_to.as_deref() == Some(dev.id.as_str());
+                    let batt = Self::connected_bt(dev, devices).and_then(|d| d.battery);
+                    if self.device_row(ui, &dev.name, &dev.name, selected, Self::output_glyph(dev, devices), batt) {
+                        self.audio.route_app(&app.pids, Some(&dev.id));
+                        self.expanded_app = None;
+                        self.last_apps_poll = None;
+                    }
+                }
+            });
+        }
+    }
+
+    fn sound_tab(&mut self, ui: &mut Ui) {
+        let pal = self.pal;
+        let devices = shared().devices.lock().unwrap().clone();
+
+        // Outputs
+        self.caption(ui, "OUTPUT DEVICE");
         let outputs = self.outputs.clone();
         self.card_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 2.0;
             if outputs.is_empty() {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new("No output devices found").font(regular(13.0)).color(pal.sub));
-                });
-                ui.add_space(6.0);
+                ui.label(egui::RichText::new("   No output devices found").font(regular(13.0)).color(pal.sub));
             }
             for dev in &outputs {
-                self.output_row(ui, dev, &devices);
+                let selected = self.default_out.as_deref() == Some(dev.id.as_str());
+                let batt = Self::connected_bt(dev, &devices).and_then(|d| d.battery);
+                if self.device_row(ui, &dev.name, &dev.name, selected, Self::output_glyph(dev, &devices), batt) {
+                    self.pick_default(&dev.id);
+                }
             }
-            ui.add_space(4.0);
-            let r = ui.available_rect_before_wrap();
-            ui.painter().hline(r.x_range().shrink(6.0), r.top(), Stroke::new(1.0_f32, pal.card_border));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.set_height(36.0);
-                let glyph = if self.muted || self.volume <= 0.001 {
-                    IC_MUTE
-                } else if self.volume < 0.34 {
-                    IC_VOL1
-                } else if self.volume < 0.67 {
-                    IC_VOL2
-                } else {
-                    IC_VOL3
-                };
-                let hint = if self.muted { "Unmute" } else { "Mute" };
-                if self.icon_button(ui, glyph, "V", hint).clicked() {
-                    if let Some(id) = self.default_out.clone() {
-                        self.muted = !self.muted;
-                        self.audio.set_mute(&id, self.muted);
-                    }
+            self.separator(ui);
+            self.master_row(ui);
+        });
+
+        // Inputs
+        self.caption(ui, "INPUT DEVICE");
+        let inputs = self.inputs.clone();
+        self.card_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if inputs.is_empty() {
+                ui.label(egui::RichText::new("   No microphones found").font(regular(13.0)).color(pal.sub));
+            }
+            for dev in &inputs {
+                let selected = self.default_in.as_deref() == Some(dev.id.as_str());
+                if self.device_row(ui, &dev.name, &dev.name, selected, IC_MIC, None) {
+                    self.pick_default(&dev.id);
                 }
-                let mut v = (self.volume * 100.0).round();
-                ui.spacing_mut().slider_width = ui.available_width() - 48.0;
-                let vis = ui.visuals_mut();
-                vis.selection.bg_fill = if self.muted { pal.sub } else { pal.accent };
-                vis.widgets.inactive.bg_fill = pal.track;
-                vis.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.accent);
-                vis.widgets.hovered.bg_fill = pal.accent;
-                vis.widgets.active.bg_fill = pal.accent;
-                let resp = ui.add_enabled(self.default_out.is_some(), egui::Slider::new(&mut v, 0.0..=100.0).show_value(false).trailing_fill(true));
-                if resp.changed() {
-                    if let Some(id) = self.default_out.clone() {
-                        self.volume = v / 100.0;
-                        self.muted = false;
-                        self.audio.set_volume(&id, self.volume);
-                        self.last_vol_poll = Some(Instant::now());
-                    }
+            }
+            self.separator(ui);
+            let glyph = if self.in_muted { IC_MIC_OFF } else { IC_MIC };
+            let hint = if self.in_muted { "Turn the microphone back on" } else { "Mute the microphone" };
+            let (toggle, v) = ui.push_id("mic-level", |ui| self.level_row(ui, glyph, hint, self.in_muted, self.in_volume, self.default_in.is_some())).inner;
+            if let Some(id) = self.default_in.clone() {
+                if toggle {
+                    self.in_muted = !self.in_muted;
+                    self.audio.set_device_mute(Flow::Input, &id, self.in_muted);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new(format!("{}", (self.volume * 100.0).round() as i32)).font(semibold(14.0)).color(pal.text));
-                });
-            });
-            // Mouse wheel over the sound card changes the volume.
-            let hovered = ui.rect_contains_pointer(ui.min_rect());
-            let scroll = ui.input(|i| i.raw_scroll_delta.y);
-            if hovered && scroll.abs() > 0.0 {
-                if let Some(id) = self.default_out.clone() {
-                    let step = if scroll > 0.0 { 0.02 } else { -0.02 };
-                    self.volume = (self.volume + step).clamp(0.0, 1.0);
-                    self.audio.set_volume(&id, self.volume);
+                if let Some(v) = v {
+                    self.in_volume = v;
+                    self.in_muted = false;
+                    self.audio.set_level(Flow::Input, &id, v);
                     self.last_vol_poll = Some(Instant::now());
                 }
             }
         });
+
+        // Per-app mixer
+        self.caption(ui, "APP MIXER");
+        let apps = self.apps.clone();
+        self.card_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if apps.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("No apps are using sound").font(semibold(13.5)).color(pal.text));
+                        ui.label(egui::RichText::new("Apps show up here once they play something.").font(regular(12.0)).color(pal.sub));
+                    });
+                });
+                ui.add_space(6.0);
+            }
+            for (i, app) in apps.iter().enumerate() {
+                if i > 0 {
+                    self.separator(ui);
+                }
+                self.app_row(ui, app, &devices);
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(4.0);
+            let note = if self.can_route {
+                "Some apps switch output only after you pause and play again."
+            } else {
+                "This version of Windows doesn't let apps use their own output device."
+            };
+            ui.label(egui::RichText::new(note).font(regular(11.5)).color(pal.sub));
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            if link(ui, pal, "Windows volume mixer").clicked() {
+                tray::open_uri("ms-settings:apps-volume");
+            }
+            ui.add_space(12.0);
+            if link(ui, pal, "Sound settings").clicked() {
+                tray::open_uri("ms-settings:sound");
+            }
+        });
+        ui.add_space(10.0);
     }
 
     fn caps_section(&mut self, ui: &mut Ui) {
@@ -629,7 +970,7 @@ impl PanelApp {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let title = if on { "Caps Lock is ON" } else { "Caps Lock is off" };
-                    ui.label(egui::RichText::new(title).font(regular(14.0)).color(if on { pal.accent } else { pal.text }));
+                    ui.label(egui::RichText::new(title).font(regular(14.0)).color(if on { pal.accent_text } else { pal.text }));
                     let sub = if on { "You're typing in capitals" } else { "Shown on the taskbar and on screen when it changes" };
                     ui.label(egui::RichText::new(sub).font(regular(12.0)).color(pal.sub));
                 });
@@ -909,7 +1250,7 @@ fn apply_settings(new: Settings, old: &Settings) {
 }
 
 fn link(ui: &mut Ui, pal: Pal, text: &str) -> Response {
-    let resp = ui.add(egui::Label::new(egui::RichText::new(text).font(regular(13.0)).color(pal.accent)).sense(Sense::click()));
+    let resp = ui.add(egui::Label::new(egui::RichText::new(text).font(regular(13.0)).color(pal.accent_text)).sense(Sense::click()));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1029,6 +1370,7 @@ impl eframe::App for PanelApp {
                                 self.caps_section(ui);
                                 self.footer(ui);
                             }
+                            Tab::Sound => self.sound_tab(ui),
                             Tab::General => self.general_tab(ui),
                             Tab::Design => self.design_tab(ui),
                         }
