@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "values": [
+    {"name": "battery check interval (default)", "group": "battery", "value": 60, "unit": "s", "source": "src/settings.rs Settings::default refresh_secs", "estimated": true},
+    {"name": "battery check interval choices", "group": "battery", "value": "30 s, 1 min, 5 min, 15 min", "source": "src/panel.rs general_tab", "estimated": true},
+    {"name": "low battery warning level (default)", "group": "battery", "value": 20, "unit": "%", "source": "src/settings.rs Settings::default low_battery_level", "estimated": true},
+    {"name": "low battery warning card shown for", "group": "battery", "value": 6, "unit": "s", "source": "src/tray.rs TIMER_ALERT 6000 ms", "estimated": true},
+    {"name": "percent shown red at or below", "group": "battery", "value": 20, "unit": "%", "source": "reference/picture-1.png and picture-2.png show 10% and 8% in red; follows the warning level"},
+    {"name": "percent shown amber at or below", "group": "battery", "value": 50, "unit": "%", "source": "src/tray.rs pct_color", "estimated": true},
+    {"name": "devices shown on the taskbar readout", "group": "taskbar", "value": 4, "source": "src/tray.rs strip_devices take(4)", "estimated": true},
+    {"name": "taskbar readout position (default)", "group": "taskbar", "value": "left side", "source": "reference/picture-2.png shows the readout at the left end of the taskbar"},
+    {"name": "Caps Lock check rate", "group": "caps lock", "value": 100, "unit": "ms", "source": "src/tray.rs TIMER_TICK 100 ms", "estimated": true},
+    {"name": "Caps Lock popup fade in", "group": "caps lock", "value": 120, "unit": "ms", "source": "src/tray.rs POPUP_IN_MS", "estimated": true},
+    {"name": "Caps Lock popup hold", "group": "caps lock", "value": 1500, "unit": "ms", "source": "src/tray.rs POPUP_HOLD_MS", "estimated": true},
+    {"name": "Caps Lock popup fade out", "group": "caps lock", "value": 350, "unit": "ms", "source": "src/tray.rs POPUP_OUT_MS", "estimated": true},
+    {"name": "volume step per mouse-wheel notch", "group": "sound", "value": 2, "unit": "%", "source": "src/panel.rs sound_section", "estimated": true},
+    {"name": "panel size", "group": "panel", "value": "440 x 620", "unit": "px", "source": "reference/picture-2.png panel is about 440 px wide"},
+    {"name": "PS5/PS4 controller battery", "group": "devices", "value": "read from the controller's own report (level 0-10 shown as 5-100%)", "source": "src/gamepad.rs parse"},
+    {"name": "Razer receiver battery", "group": "devices", "value": "read from the receiver (0-255 shown as 0-100%)", "source": "src/razer.rs scan"}
+  ]
+}

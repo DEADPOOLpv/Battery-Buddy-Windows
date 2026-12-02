@@ -1,0 +1,8 @@
+[package]
+name = "webbrowser"
+version = "1.0.99"
+edition = "2021"
+description = "Tiny local stand-in for the webbrowser crate: opens a URL with the Windows shell (the real crate needs a shlwapi import library this PC's toolchain doesn't ship)."
+
+[lib]
+path = "src/lib.rs"
