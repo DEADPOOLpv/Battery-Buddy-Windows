@@ -7,6 +7,7 @@
 //!   --demo                   use sample Bluetooth devices (for trying the look)
 //!   --settings / --design / --sound   start on the General / Design / Sound tab
 //!   --dump <file.txt>        write the Bluetooth devices found to a text file and exit
+//!   --check-update <file.txt> check GitHub for a newer release, write the result and exit
 
 #![windows_subsystem = "windows"]
 
@@ -18,7 +19,10 @@ mod panel;
 mod razer;
 mod settings;
 mod shared;
+mod theme;
 mod tray;
+mod update;
+mod window_style;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -48,7 +52,40 @@ fn already_running_signal_it() -> bool {
     }
 }
 
+/// Takes the current directory out of the DLL search order, so a DLL planted next to
+/// wherever the app was started from can't be loaded in place of a system one.
+fn harden_dll_search() {
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::SetDllDirectoryW;
+    // SAFETY: constant, NUL-terminated empty string.
+    unsafe {
+        let _ = SetDllDirectoryW(w!(""));
+    }
+}
+
+/// An output file given on the command line: must be a plain `.png`/`.txt` path whose
+/// folder exists (no device names, no streams), resolved to an absolute path.
+fn output_path(arg: &str, ext: &str) -> Option<PathBuf> {
+    if arg.contains(['\0', '*', '?', '"', '<', '>', '|']) || arg.starts_with("\\\\") {
+        return None;
+    }
+    let p = PathBuf::from(arg);
+    if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        return None;
+    }
+    // A colon is only allowed as a drive letter (rules out "file.png:stream").
+    if arg.char_indices().any(|(i, c)| c == ':' && i != 1) {
+        return None;
+    }
+    let abs = if p.is_absolute() { p } else { std::env::current_dir().ok()?.join(p) };
+    let parent = abs.parent()?;
+    let _ = std::fs::create_dir_all(parent);
+    let dir = parent.canonicalize().ok()?;
+    Some(dir.join(abs.file_name()?))
+}
+
 fn main() -> eframe::Result<()> {
+    harden_dll_search();
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot: Option<PathBuf> = None;
     let mut show = false;
@@ -57,8 +94,17 @@ fn main() -> eframe::Result<()> {
     while i < args.len() {
         match args[i].as_str() {
             "--screenshot" if i + 1 < args.len() => {
-                screenshot = Some(PathBuf::from(&args[i + 1]));
+                screenshot = output_path(&args[i + 1], "png");
+                if screenshot.is_none() {
+                    return Ok(());
+                }
                 i += 1;
+            }
+            "--check-update" if i + 1 < args.len() => {
+                if let Some(path) = output_path(&args[i + 1], "txt") {
+                    let _ = std::fs::write(path, update::check_to_text());
+                }
+                return Ok(());
             }
             "--show" => show = true,
             "--demo" => demo = true,
@@ -72,8 +118,10 @@ fn main() -> eframe::Result<()> {
             }
             "--dump" if i + 1 < args.len() => {
                 // Write what was found to a text file (for troubleshooting) and exit.
-                let text = format!("{:#?}\n", shared::read_all_devices());
-                let _ = std::fs::write(&args[i + 1], text);
+                if let Some(path) = output_path(&args[i + 1], "txt") {
+                    let text = format!("{:#?}\n", shared::read_all_devices());
+                    let _ = std::fs::write(path, text);
+                }
                 return Ok(());
             }
             _ => {}
@@ -93,10 +141,21 @@ fn main() -> eframe::Result<()> {
         shared().caps_on.store(on, Ordering::SeqCst);
     }
     shared::start_bluetooth_poller();
+    if screenshot.is_none() {
+        update::start_auto_checker();
+    }
 
+    // Pictures use the chosen panel size; the live panel is sized to its screen when opened.
+    let zoom = {
+        use shared::LockExt;
+        let s = shared().settings.locked();
+        if screenshot.is_some() && !s.panel_scale_auto { s.panel_scale.factor() } else { 1.0 }
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Battery Buddy")
-        .with_inner_size([panel::PANEL_W, panel::PANEL_H])
+        .with_inner_size([panel::PANEL_W * zoom, panel::PANEL_H * zoom])
+        // Needed for the translucent / transparent / blurred backgrounds.
+        .with_transparent(true)
         .with_decorations(false)
         .with_resizable(false)
         .with_taskbar(false);

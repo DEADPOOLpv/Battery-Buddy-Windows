@@ -1,7 +1,7 @@
 //! State shared by the panel (UI thread), the tray/popup thread and the Bluetooth poller.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use std::collections::HashMap;
@@ -10,10 +10,25 @@ use crate::bluetooth::{self, BtDevice};
 use crate::gamepad;
 use crate::razer;
 use crate::settings::Settings;
+use crate::update::UpdateStatus;
+
+/// Locking that never panics: if another thread panicked while holding the lock, the data is
+/// still plain values (settings, device lists), so carry on with it instead of crashing.
+pub trait LockExt<T> {
+    fn locked(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> LockExt<T> for Mutex<T> {
+    fn locked(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 pub const WM_APP_REFRESH: u32 = 0x8000 + 2;
 pub const WM_APP_SHOW_PANEL: u32 = 0x8000 + 3;
 pub const WM_APP_PREVIEW: u32 = 0x8000 + 4;
+/// Re-place / re-size the open panel (after a size setting changed).
+pub const WM_APP_PLACE_PANEL: u32 = 0x8000 + 5;
 pub const TRAY_CLASS: &str = "BatteryBuddyTrayWindow";
 
 pub struct Shared {
@@ -27,6 +42,9 @@ pub struct Shared {
     pub panel_visible: AtomicBool,
     pub panel_hidden_at_ms: AtomicU64,
     pub demo: AtomicBool,
+    /// Zoom the panel draws at (f32 bits): the size setting, or the fit-to-screen size.
+    pub panel_zoom: AtomicU32,
+    pub update: Mutex<UpdateStatus>,
     scan_wake: (Mutex<bool>, Condvar),
 }
 
@@ -44,8 +62,19 @@ pub fn shared() -> &'static Shared {
         panel_visible: AtomicBool::new(false),
         panel_hidden_at_ms: AtomicU64::new(0),
         demo: AtomicBool::new(false),
+        panel_zoom: AtomicU32::new(1.0f32.to_bits()),
+        update: Mutex::new(UpdateStatus::default()),
         scan_wake: (Mutex::new(false), Condvar::new()),
     })
+}
+
+pub fn panel_zoom() -> f32 {
+    let z = f32::from_bits(shared().panel_zoom.load(Ordering::SeqCst));
+    if z.is_finite() { z.clamp(0.5, 2.0) } else { 1.0 }
+}
+
+pub fn set_panel_zoom(z: f32) {
+    shared().panel_zoom.store(z.to_bits(), Ordering::SeqCst);
 }
 
 pub fn now_ms() -> u64 {
@@ -76,7 +105,7 @@ pub fn notify_tray() {
 
 pub fn request_scan() {
     let (lock, cv) = &shared().scan_wake;
-    *lock.lock().unwrap() = true;
+    *lock.locked() = true;
     cv.notify_all();
 }
 
@@ -161,8 +190,8 @@ pub fn read_all_devices() -> Vec<BtDevice> {
 pub fn scan_now() {
     let s = shared();
     let devices = if s.demo.load(Ordering::SeqCst) { bluetooth::demo_devices() } else { read_all_devices() };
-    *s.devices.lock().unwrap() = devices;
-    *s.last_scan.lock().unwrap() = Some(Instant::now());
+    *s.devices.locked() = devices;
+    *s.last_scan.locked() = Some(Instant::now());
     notify_tray();
     repaint();
 }
@@ -173,11 +202,14 @@ pub fn start_bluetooth_poller() {
         .name("bluetooth-poller".into())
         .spawn(|| loop {
             scan_now();
-            let secs = shared().settings.lock().unwrap().refresh_secs.max(10) as u64;
+            let secs = shared().settings.locked().refresh_secs.max(10) as u64;
             let (lock, cv) = &shared().scan_wake;
-            let mut woke = lock.lock().unwrap();
+            let mut woke = lock.locked();
             if !*woke {
-                woke = cv.wait_timeout(woke, Duration::from_secs(secs)).unwrap().0;
+                woke = match cv.wait_timeout(woke, Duration::from_secs(secs)) {
+                    Ok((g, _)) => g,
+                    Err(p) => p.into_inner().0,
+                };
             }
             *woke = false;
         })

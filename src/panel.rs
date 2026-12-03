@@ -14,13 +14,17 @@ use std::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Galley, Layout,
+    pos2, vec2, Align, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Galley, Layout,
     Margin, Rect, Response, Sense, Stroke, StrokeKind, Ui,
 };
 
+use crate::shared::LockExt;
 use crate::audio::{self, AppSession, Audio, Flow, OutputDevice};
 use crate::bluetooth::{BtDevice, DeviceKind};
-use crate::settings::{self, Corner, PopupPos, Settings, StripPos};
+use crate::settings::{self, Corner, Opacity, PanelScale, PopupPos, PopupScale, Settings, StripPos};
+use crate::theme::{Backdrop, Palette, Preset, Rgb, ThemeMode, ThemeSpec};
+use crate::update::{self, UpdateStatus};
+use crate::window_style;
 use crate::shared::{self, shared};
 use crate::tray::{self, ScreenChoice};
 
@@ -71,53 +75,76 @@ struct Pal {
     tab_active: Color32,
     batt: Color32,
     batt_off: Color32,
+    /// 1.0 for rounded corners, smaller for squarer ones.
+    round: f32,
 }
 
 fn hex(rgb: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
-impl Pal {
-    fn new(light: bool) -> Self {
-        if light {
-            Pal {
-                bg: hex(0xfbf7f4),
-                card: hex(0xffffff),
-                card_border: hex(0xecdcd0),
-                tile: hex(0xffe3d3),
-                tile_off: hex(0xf2ebe5),
-                hover: hex(0xf7ece5),
-                text: hex(0x1b1b1b),
-                sub: hex(0x6b5d53),
-                accent: hex(tray::ACCENT_LIGHT),
-                accent_text: hex(tray::ACCENT_TEXT_LIGHT),
-                on_accent: hex(tray::ON_ACCENT),
-                track: hex(0xecdcd0),
-                frame: hex(0xf0a77d),
-                tab_active: hex(0xffe6d8),
-                batt: hex(0x6b5d53),
-                batt_off: hex(0xbcaea4),
-            }
-        } else {
-            Pal {
-                bg: hex(0x15110f),
-                card: hex(0x221a16),
-                card_border: hex(0x3a2b22),
-                tile: hex(0x40210f),
-                tile_off: hex(0x2c231e),
-                hover: hex(0x30251f),
-                text: hex(0xf6efe9),
-                sub: hex(0xb5a69b),
-                accent: hex(tray::ACCENT_DARK),
-                accent_text: hex(tray::ACCENT_DARK),
-                on_accent: hex(tray::ON_ACCENT),
-                track: hex(0x3d2e25),
-                frame: hex(0xa8431a),
-                tab_active: hex(0x4a230f),
-                batt: hex(0xd9cdc4),
-                batt_off: hex(0x8f8077),
-            }
+fn c32(c: Rgb) -> Color32 {
+    Color32::from_rgb(c.r(), c.g(), c.b())
+}
+
+fn c32a(c: Rgb, alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// Everything the panel's colours depend on; the palette is rebuilt only when this changes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct LookKey {
+    accent: Rgb,
+    tint: bool,
+    light: bool,
+    backdrop: Backdrop,
+    opacity: u16,
+    rounded: bool,
+}
+
+impl LookKey {
+    fn of(s: &Settings, windows_light: bool) -> Self {
+        LookKey {
+            accent: s.accent,
+            tint: s.tint,
+            light: s.theme_mode.is_light(windows_light),
+            backdrop: s.backdrop,
+            opacity: s.opacity.get(),
+            rounded: s.rounded,
         }
+    }
+}
+
+impl Pal {
+    fn new(k: LookKey) -> Self {
+        let p = Palette::new(ThemeSpec { accent: k.accent, light: k.light, tint: k.tint });
+        let op = k.opacity.min(100) as u8;
+        let wa = k.backdrop.window_alpha(op);
+        let ca = k.backdrop.card_alpha(op);
+        Pal {
+            bg: c32a(p.bg, wa),
+            card: c32a(p.card, ca),
+            card_border: c32(p.card_border),
+            tile: c32a(p.tile, ca.max(0.8)),
+            tile_off: c32a(p.tile_off, ca),
+            hover: c32a(p.hover, ca.max(0.7)),
+            text: c32(p.text),
+            sub: c32(p.sub),
+            accent: c32(p.accent),
+            accent_text: c32(p.accent_text),
+            on_accent: c32(p.on_accent),
+            track: c32(p.track),
+            frame: c32(p.frame),
+            tab_active: c32a(p.tab_active, ca.max(0.8)),
+            batt: c32(p.batt),
+            batt_off: c32(p.batt_off),
+            round: if k.rounded { 1.0 } else { 0.3 },
+        }
+    }
+
+    /// A corner radius scaled for the rounded/square setting.
+    fn r(&self, v: f32) -> f32 {
+        (v * self.round).round()
     }
 }
 
@@ -158,6 +185,13 @@ pub struct PanelApp {
     show_disconnected: bool,
     light: bool,
     pal: Pal,
+    look_key: LookKey,
+    windows_light: bool,
+    /// (backdrop, rounded, dark) last applied to the window.
+    styled: Option<(Backdrop, bool, bool)>,
+    blur_ok: bool,
+    hex_edit: String,
+    hex_error: bool,
     has_icons: bool,
     last_theme_check: Instant,
     screens: Vec<ScreenChoice>,
@@ -170,7 +204,9 @@ fn load_fonts(ctx: &egui::Context) -> bool {
     let read = |f: &str| std::fs::read(format!("{dir}\\Fonts\\{f}")).ok();
     if let Some(b) = read("segoeui.ttf") {
         fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(b)));
-        fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "segoe".into());
+        if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+            family.insert(0, "segoe".into());
+        }
     }
     let semibold = read("seguisb.ttf").or_else(|| read("segoeuib.ttf"));
     let mut sb_family = vec![];
@@ -257,21 +293,16 @@ impl PanelApp {
             }
         }
         shared().panel_hwnd.store(hwnd, Ordering::SeqCst);
-        if hwnd != 0 {
-            unsafe {
-                use windows::Win32::Foundation::HWND;
-                use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
-                let pref = DWMWCP_ROUND;
-                let _ = DwmSetWindowAttribute(
-                    HWND(hwnd as *mut _),
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    &pref as *const _ as *const _,
-                    std::mem::size_of_val(&pref) as u32,
-                );
-            }
-        }
-        let light = settings::apps_light_theme();
+        let windows_light = settings::apps_light_theme();
+        let look_key = LookKey::of(&shared().settings.locked(), windows_light);
+        let light = look_key.light;
         cc.egui_ctx.set_visuals(if light { egui::Visuals::light() } else { egui::Visuals::dark() });
+        if screenshot.is_some() {
+            // Pictures use the chosen size (auto mode draws at 100 %).
+            let s = shared().settings.locked().clone();
+            shared::set_panel_zoom(if s.panel_scale_auto { 1.0 } else { s.panel_scale.factor() });
+        }
+        cc.egui_ctx.set_zoom_factor(shared::panel_zoom());
         let mut app = Self {
             start_hidden: screenshot.is_none() && !show_at_start,
             screenshot,
@@ -305,7 +336,13 @@ impl PanelApp {
             was_focused: false,
             show_disconnected: EXPAND_PAIRED.load(Ordering::SeqCst),
             light,
-            pal: Pal::new(light),
+            pal: Pal::new(look_key),
+            look_key,
+            windows_light,
+            styled: None,
+            blur_ok: true,
+            hex_edit: look_key.accent.to_hex(),
+            hex_error: false,
             has_icons,
             last_theme_check: Instant::now(),
             screens: Vec::new(),
@@ -378,7 +415,7 @@ impl PanelApp {
         egui::Frame::new()
             .fill(self.pal.card)
             .stroke(Stroke::new(1.0_f32, self.pal.card_border))
-            .corner_radius(8)
+            .corner_radius(self.pal.r(8.0))
             .inner_margin(Margin::symmetric(12, 10))
     }
 
@@ -386,7 +423,7 @@ impl PanelApp {
 
     fn header(&mut self, ui: &mut Ui) {
         let pal = self.pal;
-        let connected = shared().devices.lock().unwrap().iter().filter(|d| d.connected).count();
+        let connected = shared().devices.locked().iter().filter(|d| d.connected).count();
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.set_height(40.0);
@@ -422,8 +459,8 @@ impl PanelApp {
         egui::Frame::new().inner_margin(Margin::symmetric(16, 0)).show(ui, |ui| {
             let w = ui.available_width();
             let (rect, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
-            ui.painter().rect_filled(rect, 8.0, pal.card);
-            ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0_f32, pal.card_border), StrokeKind::Inside);
+            ui.painter().rect_filled(rect, pal.r(8.0), pal.card);
+            ui.painter().rect_stroke(rect, pal.r(8.0), Stroke::new(1.0_f32, pal.card_border), StrokeKind::Inside);
             let tabs = [(Tab::Devices, "Devices"), (Tab::Sound, "Sound"), (Tab::General, "General"), (Tab::Design, "Design")];
             let seg = (rect.width() - 6.0) / tabs.len() as f32;
             for (i, (tab, label)) in tabs.iter().enumerate() {
@@ -431,8 +468,8 @@ impl PanelApp {
                 let resp = ui.interact(r, ui.id().with(("tab", i)), Sense::click());
                 let active = self.tab == *tab;
                 if active {
-                    ui.painter().rect_filled(r, 6.0, pal.tab_active);
-                    ui.painter().rect_stroke(r, 6.0, Stroke::new(1.0_f32, pal.accent), StrokeKind::Inside);
+                    ui.painter().rect_filled(r, pal.r(6.0), pal.tab_active);
+                    ui.painter().rect_stroke(r, pal.r(6.0), Stroke::new(1.0_f32, pal.accent), StrokeKind::Inside);
                 } else if resp.hovered() {
                     ui.painter().rect_filled(r, 6.0, pal.hover);
                 }
@@ -451,14 +488,14 @@ impl PanelApp {
 
     fn device_card(&self, ui: &mut Ui, d: &BtDevice) {
         let pal = self.pal;
-        let low_level = shared().settings.lock().unwrap().low_battery_level;
+        let low_level = shared().settings.locked().low_battery_level;
         let w = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(vec2(w, 60.0), Sense::hover());
         let p = ui.painter();
-        p.rect_filled(rect, 8.0, pal.card);
-        p.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, pal.card_border), StrokeKind::Inside);
+        p.rect_filled(rect, pal.r(8.0), pal.card);
+        p.rect_stroke(rect, pal.r(8.0), Stroke::new(1.0_f32, pal.card_border), StrokeKind::Inside);
         let tile = Rect::from_min_size(pos2(rect.left() + 12.0, rect.center().y - 18.0), vec2(36.0, 36.0));
-        p.rect_filled(tile, 8.0, if d.connected { pal.tile } else { pal.tile_off });
+        p.rect_filled(tile, pal.r(8.0), if d.connected { pal.tile } else { pal.tile_off });
         let (cp, fb) = kind_icon(d.kind);
         p.text(tile.center(), Align2::CENTER_CENTER, self.icon(cp, fb), icon_font(17.0), if d.connected { pal.accent_text } else { pal.sub });
 
@@ -480,7 +517,7 @@ impl PanelApp {
         let batt = Rect::from_min_size(pos2(rect.right() - 92.0, rect.center().y - 7.5), vec2(30.0, 15.0));
         let (text, col, fill) = match (d.connected, level) {
             (true, Some(b)) => {
-                let c = hex(tray::pct_color(b, low_level, self.light));
+                let c = hex(tray::pct_color(b, low_level, self.look_key.light));
                 let f = if b > 50 { hex(tray::level_color(b)) } else { c };
                 (format!("{b}%"), c, f)
             }
@@ -492,7 +529,7 @@ impl PanelApp {
     }
 
     fn devices_section(&mut self, ui: &mut Ui) {
-        let devices = shared().devices.lock().unwrap().clone();
+        let devices = shared().devices.locked().clone();
         let connected: Vec<&BtDevice> = devices.iter().filter(|d| d.connected).collect();
         let disconnected: Vec<&BtDevice> = devices.iter().filter(|d| !d.connected).collect();
         let pal = self.pal;
@@ -666,7 +703,7 @@ impl PanelApp {
     fn sound_section(&mut self, ui: &mut Ui) {
         let pal = self.pal;
         self.caption(ui, "SOUND");
-        let devices = shared().devices.lock().unwrap().clone();
+        let devices = shared().devices.locked().clone();
         let outputs = self.outputs.clone();
         let current = outputs.iter().find(|o| Some(&o.id) == self.default_out.as_ref()).cloned();
         self.card_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
@@ -772,7 +809,7 @@ impl PanelApp {
             chip_w = g.size().x + 34.0;
             let chip = Rect::from_min_size(pos2(rect.right() - chip_w - 4.0, rect.center().y - 13.0), vec2(chip_w, 26.0));
             let resp = ui.interact(chip, ui.id().with(("route", &app.key)), Sense::click());
-            let radius = CornerRadius::same(13);
+            let radius = pal.r(13.0);
             let active = expanded || app.routed_to.is_some();
             ui.painter().rect_filled(chip, radius, if expanded { pal.tab_active } else if resp.hovered() { pal.hover } else { pal.card });
             ui.painter().rect_stroke(chip, radius, Stroke::new(1.0_f32, if active { pal.accent } else { pal.card_border }), StrokeKind::Inside);
@@ -846,7 +883,7 @@ impl PanelApp {
 
     fn sound_tab(&mut self, ui: &mut Ui) {
         let pal = self.pal;
-        let devices = shared().devices.lock().unwrap().clone();
+        let devices = shared().devices.locked().clone();
 
         // Outputs
         self.caption(ui, "OUTPUT DEVICE");
@@ -952,7 +989,7 @@ impl PanelApp {
         let pal = self.pal;
         let on = shared().caps_on.load(Ordering::SeqCst);
         self.caption(ui, "CAPS LOCK");
-        let mut st = shared().settings.lock().unwrap().clone();
+        let mut st = shared().settings.locked().clone();
         let before = st.clone();
         self.card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -995,8 +1032,8 @@ impl PanelApp {
     }
 
     fn footer(&self, ui: &mut Ui) {
-        let last = *shared().last_scan.lock().unwrap();
-        let secs = shared().settings.lock().unwrap().refresh_secs;
+        let last = *shared().last_scan.locked();
+        let secs = shared().settings.locked().refresh_secs;
         let ago = match last {
             Some(t) => {
                 let s = t.elapsed().as_secs();
@@ -1021,7 +1058,7 @@ impl PanelApp {
 
     fn general_tab(&mut self, ui: &mut Ui) {
         let pal = self.pal;
-        let mut st = shared().settings.lock().unwrap().clone();
+        let mut st = shared().settings.locked().clone();
         let before = st.clone();
 
         self.caption(ui, "BATTERY");
@@ -1089,6 +1126,8 @@ impl PanelApp {
             }
         });
 
+        self.updates_card(ui, &mut st);
+
         self.caption(ui, "STARTUP");
         self.card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1121,7 +1160,7 @@ impl PanelApp {
         });
         ui.add_space(10.0);
         ui.vertical_centered(|ui| {
-            ui.label(egui::RichText::new(format!("Battery Buddy {}", env!("CARGO_PKG_VERSION"))).font(regular(11.5)).color(pal.sub));
+            ui.label(egui::RichText::new(format!("Battery Buddy {}", update::CURRENT)).font(regular(11.5)).color(pal.sub));
         });
         ui.add_space(10.0);
 
@@ -1139,21 +1178,134 @@ impl PanelApp {
             self.screens_at = Some(Instant::now());
         }
         let screens = self.screens.clone();
-        let mut st = shared().settings.lock().unwrap().clone();
+        let mut st = shared().settings.locked().clone();
         let before = st.clone();
 
+        // ------------------------------------------------ colour theme
+        self.caption(ui, "THEME");
+        self.card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new("Mode").font(regular(13.0)).color(pal.text));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for m in ThemeMode::ALL {
+                    if chip(ui, pal, m.label(), st.theme_mode == m).clicked() {
+                        st.theme_mode = m;
+                    }
+                }
+            });
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("Colour").font(regular(13.0)).color(pal.text));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
+                for p in Preset::ALL {
+                    if swatch(ui, pal, c32(p.color()), st.accent == p.color()).on_hover_text(p.label()).clicked() {
+                        st.accent = p.color();
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Custom").font(regular(13.0)).color(pal.text));
+                ui.add_space(6.0);
+                let mut rgb = [st.accent.r(), st.accent.g(), st.accent.b()];
+                if egui::widgets::color_picker::color_edit_button_srgb(ui, &mut rgb).on_hover_text("Pick any colour").changed() {
+                    st.accent = Rgb::new(rgb[0], rgb[1], rgb[2]);
+                }
+                ui.visuals_mut().extreme_bg_color = pal.tile_off;
+                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.card_border);
+                let edit = ui.add(egui::TextEdit::singleline(&mut self.hex_edit).desired_width(84.0).char_limit(7).font(regular(13.0)).hint_text("#RRGGBB"));
+                if edit.changed() {
+                    match Rgb::parse(&self.hex_edit) {
+                        Ok(c) => {
+                            st.accent = c;
+                            self.hex_error = false;
+                        }
+                        Err(_) => self.hex_error = true,
+                    }
+                }
+                if !edit.has_focus() && Rgb::parse(&self.hex_edit).ok() != Some(st.accent) {
+                    self.hex_edit = st.accent.to_hex();
+                    self.hex_error = false;
+                }
+                if self.hex_error {
+                    ui.label(egui::RichText::new("Use #RRGGBB").font(regular(12.0)).color(hex(0xef4444)));
+                } else if Preset::of(st.accent).is_none() {
+                    ui.label(egui::RichText::new("Custom colour").font(regular(12.0)).color(pal.sub));
+                }
+            });
+            ui.add_space(4.0);
+            toggle_row(ui, pal, "Tint backgrounds with the colour", None, &mut st.tint);
+        });
+
+        // ------------------------------------------------ background
+        self.caption(ui, "BACKGROUND");
+        self.card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for b in Backdrop::ALL {
+                    if chip(ui, pal, b.label(), st.backdrop == b).clicked() {
+                        st.backdrop = b;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            let note = match st.backdrop {
+                Backdrop::Solid => "A plain, fully opaque background.",
+                Backdrop::Translucent => "The desktop shows through the background.",
+                Backdrop::Blur if !self.blur_ok => "Blur needs Windows 11 (22H2 or later); this PC shows it translucent.",
+                Backdrop::Blur => "Frosted glass: what's behind the panel is blurred.",
+                Backdrop::Transparent => "No background, only the cards. Pop-ups keep a light backing so they stay readable.",
+            };
+            ui.label(egui::RichText::new(note).font(regular(11.5)).color(pal.sub));
+            if matches!(st.backdrop, Backdrop::Translucent | Backdrop::Blur) {
+                ui.add_space(6.0);
+                let mut o = st.opacity.get();
+                if pct_slider(ui, pal, "Opacity", &mut o, Opacity::MIN, Opacity::MAX) {
+                    st.opacity = Opacity::new(o);
+                }
+            }
+            ui.add_space(4.0);
+            toggle_row(ui, pal, "Rounded corners", None, &mut st.rounded);
+        });
+
+        // ------------------------------------------------ size
+        self.caption(ui, "SIZE");
+        self.card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            toggle_row(ui, pal, "Fit the panel to my screen", Some("Shrinks it on small screens so nothing is cut off"), &mut st.panel_scale_auto);
+            if !st.panel_scale_auto {
+                let mut v = st.panel_scale.get();
+                if pct_slider(ui, pal, "Panel size", &mut v, PanelScale::MIN, PanelScale::MAX) {
+                    st.panel_scale = PanelScale::new(v);
+                }
+            }
+            ui.add_space(4.0);
+            let mut v = st.popup_scale.get();
+            if pct_slider(ui, pal, "Pop-up size", &mut v, PopupScale::MIN, PopupScale::MAX) {
+                st.popup_scale = PopupScale::new(v);
+            }
+            ui.label(egui::RichText::new("Caps Lock popup, corner badge and the card over the readout.").font(regular(11.5)).color(pal.sub));
+            ui.add_space(4.0);
+            if link(ui, pal, "Show me the popup").clicked() {
+                tray::preview_popup();
+            }
+        });
+
+        // ------------------------------------------------ taskbar readout
         self.caption(ui, "TASKBAR READOUT");
         self.card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             toggle_row(ui, pal, "Show on the taskbar", Some("Device icon, battery and % \u{2014} click it to open this panel"), &mut st.taskbar_strip);
             if st.taskbar_strip {
+                toggle_row(ui, pal, "Show percentages", None, &mut st.strip_show_pct);
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("Screen").font(regular(13.0)).color(pal.text));
                 ui.add_space(4.0);
-                let current = screens
-                    .iter()
-                    .position(|c| c.device == st.taskbar_monitor)
-                    .or_else(|| screens.iter().position(|c| c.primary));
+                let current = screens.iter().position(|c| c.device == st.taskbar_monitor).or_else(|| screens.iter().position(|c| c.primary));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                     if screens.is_empty() {
@@ -1176,7 +1328,16 @@ impl PanelApp {
                         }
                     }
                 });
-                ui.add_space(6.0);
+                if st.strip_pos == StripPos::Custom {
+                    ui.add_space(6.0);
+                    let mut v = st.strip_offset_permille / 10;
+                    if pct_slider(ui, pal, "Along the taskbar", &mut v, 0, 100) {
+                        st.strip_offset_permille = v.min(100) * 10;
+                    }
+                }
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Tip: drag the readout along the taskbar to put it anywhere.").font(regular(11.5)).color(pal.sub));
+                ui.add_space(4.0);
             }
         });
 
@@ -1189,19 +1350,59 @@ impl PanelApp {
             }
         });
         ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("Tip: right-click the readout on the taskbar for quick switches, or start the app again to open this panel.")
-                    .font(regular(11.5))
-                    .color(pal.sub),
-            );
+            if link(ui, pal, "Reset the look to defaults").clicked() {
+                let d = Settings::default();
+                st.theme_mode = d.theme_mode;
+                st.accent = d.accent;
+                st.tint = d.tint;
+                st.backdrop = d.backdrop;
+                st.opacity = d.opacity;
+                st.rounded = d.rounded;
+                st.panel_scale_auto = d.panel_scale_auto;
+                st.panel_scale = d.panel_scale;
+                st.popup_scale = d.popup_scale;
+            }
         });
         ui.add_space(10.0);
 
         if st != before {
             apply_settings(st, &before);
         }
+    }
+
+    fn updates_card(&mut self, ui: &mut Ui, st: &mut Settings) {
+        let pal = self.pal;
+        self.caption(ui, "UPDATES");
+        let status = shared().update.locked().clone();
+        self.card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(egui::RichText::new(format!("Battery Buddy {}", update::CURRENT)).font(semibold(14.0)).color(pal.text));
+            let (line, col) = match &status {
+                UpdateStatus::NotChecked => ("Not checked yet".to_string(), pal.sub),
+                UpdateStatus::Checking => ("Checking\u{2026}".to_string(), pal.sub),
+                UpdateStatus::UpToDate => ("You have the latest version".to_string(), pal.sub),
+                UpdateStatus::Available(r) => (format!("Version {} is available", r.version), pal.accent_text),
+                UpdateStatus::Failed(e) => (format!("Couldn't check: {e}"), hex(0xef4444)),
+                UpdateStatus::NoSource => ("This build has no update source".to_string(), pal.sub),
+            };
+            ui.label(egui::RichText::new(line).font(regular(12.0)).color(col));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let checking = matches!(status, UpdateStatus::Checking);
+                if action_button(ui, pal, "Check now", false, !checking).clicked() {
+                    update::check_now();
+                }
+                if let UpdateStatus::Available(r) = &status {
+                    if action_button(ui, pal, &format!("Download {}", r.version), true, true).on_hover_text("Opens the release page in your browser").clicked() {
+                        tray::open_uri(&r.page);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            toggle_row(ui, pal, "Check automatically", Some("Once a day, from the app's GitHub releases"), &mut st.auto_update);
+        });
     }
 
     fn save_screenshot(&self, ctx: &egui::Context) {
@@ -1216,8 +1417,12 @@ impl PanelApp {
         if let Some(img) = images.last() {
             let [w, h] = img.size;
             let mut bytes = Vec::with_capacity(w * h * 4);
+            let bg = Color32::from_rgb(self.pal.bg.r(), self.pal.bg.g(), self.pal.bg.b());
             for c in &img.pixels {
-                bytes.extend_from_slice(&c.to_srgba_unmultiplied());
+                // Pixels are premultiplied: out = c + bg * (1 - alpha).
+                let k = 255 - u16::from(c.a());
+                let mix = |fg: u8, b: u8| (u16::from(fg) + u16::from(b) * k / 255).min(255) as u8;
+                bytes.extend_from_slice(&[mix(c.r(), bg.r()), mix(c.g(), bg.g()), mix(c.b(), bg.b()), 255]);
             }
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
@@ -1241,12 +1446,67 @@ fn fmt_interval(secs: u32) -> String {
 
 fn apply_settings(new: Settings, old: &Settings) {
     let refresh_changed = new.refresh_secs != old.refresh_secs;
+    let size_changed = new.panel_scale_auto != old.panel_scale_auto || new.panel_scale != old.panel_scale;
     new.save();
-    *shared().settings.lock().unwrap() = new;
+    *shared().settings.locked() = new;
     shared::notify_tray();
     if refresh_changed {
         shared::request_scan();
     }
+    if size_changed {
+        tray::post_place_panel();
+    }
+}
+
+/// Labelled percentage slider. Returns true when the value changed.
+fn pct_slider(ui: &mut Ui, pal: Pal, label: &str, value: &mut u16, min: u16, max: u16) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).font(regular(13.0)).color(pal.text));
+        let mut v = f32::from(*value);
+        ui.spacing_mut().slider_width = (ui.available_width() - 56.0).max(60.0);
+        let vis = ui.visuals_mut();
+        vis.selection.bg_fill = pal.accent;
+        vis.widgets.inactive.bg_fill = pal.track;
+        vis.widgets.hovered.bg_fill = pal.accent;
+        vis.widgets.active.bg_fill = pal.accent;
+        if ui.add(egui::Slider::new(&mut v, f32::from(min)..=f32::from(max)).step_by(5.0).show_value(false).trailing_fill(true)).changed() {
+            // The slider keeps v inside min..=max, so the conversion can't truncate.
+            *value = v.round().clamp(f32::from(min), f32::from(max)) as u16;
+            changed = true;
+        }
+        ui.label(egui::RichText::new(format!("{}%", *value)).font(semibold(13.0)).color(pal.text));
+    });
+    changed
+}
+
+/// A round colour swatch; a ring marks the chosen one.
+fn swatch(ui: &mut Ui, pal: Pal, color: Color32, selected: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.circle_stroke(rect.center(), 13.5, Stroke::new(2.0_f32, pal.text));
+        p.circle_filled(rect.center(), 10.0, color);
+    } else {
+        p.circle_filled(rect.center(), if resp.hovered() { 12.5 } else { 11.5 }, color);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
+/// A filled (primary) or outlined button in the theme colours.
+fn action_button(ui: &mut Ui, pal: Pal, text: &str, primary: bool, enabled: bool) -> Response {
+    let (fill, fg, stroke) = if primary { (pal.accent, pal.on_accent, pal.accent) } else { (pal.tile_off, pal.text, pal.card_border) };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(text).font(regular(13.0)).color(fg))
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, stroke))
+            .corner_radius(pal.r(6.0))
+            .min_size(vec2(0.0, 30.0)),
+    )
 }
 
 fn link(ui: &mut Ui, pal: Pal, text: &str) -> Response {
@@ -1263,7 +1523,7 @@ fn chip(ui: &mut Ui, pal: Pal, text: &str, selected: bool) -> Response {
     let size = galley.size() + vec2(22.0, 10.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
-    let radius = CornerRadius::same((size.y / 2.0) as u8);
+    let radius = pal.r(size.y / 2.0);
     if selected {
         p.rect_filled(rect, radius, pal.tab_active);
         p.rect_stroke(rect, radius, Stroke::new(1.0_f32, pal.accent), StrokeKind::Inside);
@@ -1317,22 +1577,38 @@ fn toggle_row(ui: &mut Ui, pal: Pal, label: &str, sub: Option<&str>, on: &mut bo
 
 impl eframe::App for PanelApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        self.pal.bg.to_normalized_gamma_f32()
+        // The panel's own frame paints the background (possibly see-through), so clear to
+        // fully transparent and let the window's alpha reach the desktop.
+        [0.0, 0.0, 0.0, 0.0]
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames += 1;
 
-        // Follow the Windows light/dark setting.
+        // Follow the Windows light/dark setting and the look settings.
         if self.last_theme_check.elapsed() > Duration::from_secs(3) {
             self.last_theme_check = Instant::now();
-            let light = settings::apps_light_theme();
-            if light != self.light {
-                self.light = light;
-                self.pal = Pal::new(light);
-                ctx.set_visuals(if light { egui::Visuals::light() } else { egui::Visuals::dark() });
+            let wl = settings::apps_light_theme();
+            if wl != self.windows_light {
+                self.windows_light = wl;
                 shared::notify_tray();
             }
+        }
+        let key = LookKey::of(&shared().settings.locked(), self.windows_light);
+        if key != self.look_key {
+            self.look_key = key;
+            self.pal = Pal::new(key);
+            self.light = key.light;
+            ctx.set_visuals(if key.light { egui::Visuals::light() } else { egui::Visuals::dark() });
+        }
+        let style = (key.backdrop, key.rounded, !key.light);
+        if self.styled != Some(style) && self.screenshot.is_none() {
+            self.styled = Some(style);
+            self.blur_ok = window_style::apply(self.hwnd, key.backdrop, key.rounded, !key.light);
+        }
+        let zoom = shared::panel_zoom();
+        if (ctx.zoom_factor() - zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(zoom);
         }
 
         if self.screenshot.is_none() {

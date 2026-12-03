@@ -14,26 +14,25 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CAPITAL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CAPITAL};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::shared::LockExt;
 use crate::bluetooth::{BtDevice, DeviceKind};
 use crate::canvas::{self, Canvas, Rgba};
 use crate::settings::{self, Corner, PopupPos, Settings, StripPos};
-use crate::shared::{self, shared, WM_APP_PREVIEW, WM_APP_REFRESH, WM_APP_SHOW_PANEL};
+use crate::shared::{self, shared, WM_APP_PLACE_PANEL, WM_APP_PREVIEW, WM_APP_REFRESH, WM_APP_SHOW_PANEL};
+use crate::theme::{readable_on, Palette, Rgb, ThemeSpec};
 
 const TIMER_TICK: usize = 1;
 const TIMER_POPUP: usize = 2;
 const TIMER_ALERT: usize = 3;
+/// Fast timer that keeps the readout glued to an auto-hiding taskbar while it slides.
+const TIMER_FOLLOW: usize = 4;
+const FOLLOW_MS: u32 = 16;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-/// The app's theme colour (#FE5000). On light backgrounds text uses a deeper shade so it stays readable.
-pub const ACCENT_DARK: u32 = 0xfe5000;
-pub const ACCENT_LIGHT: u32 = 0xfe5000;
-pub const ACCENT_TEXT_LIGHT: u32 = 0xc93f00;
-/// White text on the orange theme colour.
-pub const ON_ACCENT: u32 = 0xffffff;
 
 struct Overlay {
     hwnd: HWND,
@@ -60,6 +59,21 @@ struct Tray {
     strip_hover: bool,
     strip_sig: String,
     tick: u32,
+    /// Taskbar window the readout is on, and its last rectangle (for the follow timer).
+    bar_hwnd: HWND,
+    last_bar: RECT,
+    follow_on: bool,
+    drag: Option<Drag>,
+}
+
+/// The readout being dragged along the taskbar.
+struct Drag {
+    cursor0: i32,
+    x0: i32,
+    min_x: i32,
+    max_x: i32,
+    threshold: i32,
+    moved: bool,
 }
 
 thread_local! {
@@ -87,9 +101,7 @@ fn fg(light: bool) -> u32 {
     if light { 0x1b1b1b } else { 0xffffff }
 }
 
-pub fn accent(light: bool) -> u32 {
-    if light { ACCENT_LIGHT } else { ACCENT_DARK }
-}
+
 
 /// Colour of a percentage label: normal text when fine, amber when getting low, red when low.
 pub fn pct_color(p: u8, low_level: u8, light: bool) -> u32 {
@@ -107,13 +119,49 @@ fn fill_color(p: u8, low_level: u8, light: bool) -> u32 {
     if p > 50 { 0x5fcf6b } else { pct_color(p, low_level, light) }
 }
 
-fn gold(light: bool) -> u32 {
-    if light { ACCENT_TEXT_LIGHT } else { ACCENT_DARK }
+
+
+/// Colours and shape for the on-screen pieces, read from the settings once per drawing (no
+/// lock is held while drawing).
+#[derive(Clone, Copy, Debug)]
+pub struct Look {
+    pub pal: Palette,
+    pub light: bool,
+    /// Background opacity of pop-ups and the hover card.
+    pub bg_alpha: f32,
+    /// 1.0 = rounded corners, smaller = squarer.
+    pub round: f32,
+    /// Accent for icons drawn straight on the taskbar.
+    pub glyph: u32,
 }
 
-/// Theme colour for text (deeper on light backgrounds).
-pub fn accent_text(light: bool) -> u32 {
-    if light { ACCENT_TEXT_LIGHT } else { ACCENT_DARK }
+impl Look {
+    fn build(s: &Settings, light: bool) -> Self {
+        let pal = Palette::new(ThemeSpec { accent: s.accent, light, tint: s.tint });
+        // Taskbar backgrounds are roughly these greys; keep icons readable on them.
+        let bar = Rgb::from_u32(if light { 0xeeeeee } else { 0x1c1c1c });
+        Look {
+            pal,
+            light,
+            bg_alpha: s.backdrop.card_alpha(s.opacity.get().min(100) as u8).clamp(0.3, 0.98),
+            round: if s.rounded { 1.0 } else { 0.3 },
+            glyph: readable_on(s.accent, bar, 3.0).to_u32(),
+        }
+    }
+
+    /// For pop-ups and cards: the person's light/dark choice.
+    pub fn overlay(s: &Settings) -> Self {
+        Self::build(s, s.theme_mode.is_light(settings::system_light_theme()))
+    }
+
+    /// For the readout: always the taskbar's own theme, since it is drawn on the taskbar.
+    pub fn taskbar(s: &Settings) -> Self {
+        Self::build(s, settings::system_light_theme())
+    }
+
+    fn c(&self, rgb: Rgb) -> u32 {
+        rgb.to_u32()
+    }
 }
 
 pub fn kind_glyph(kind: DeviceKind) -> char {
@@ -147,12 +195,13 @@ fn draw_glyph(c: &mut Canvas, kind: DeviceKind, x: i32, y: i32, w: i32, h: i32, 
     }
 }
 
-/// A small "A" key cap: filled orange when Caps Lock is on, an outline when off.
-fn draw_keycap(c: &mut Canvas, x: f32, y: f32, s: f32, on: bool, light: bool, scale: f32) {
-    let r = s * 0.24;
+/// A small "A" key cap: filled with the theme colour when Caps Lock is on, an outline when off.
+fn draw_keycap(c: &mut Canvas, x: f32, y: f32, s: f32, on: bool, look: &Look, scale: f32) {
+    let r = s * 0.24 * look.round;
+    let light = look.light;
     if on {
-        c.fill_rrect(x, y, s, s, r, Rgba::hex(accent(light), 1.0));
-        let t = ON_ACCENT;
+        c.fill_rrect(x, y, s, s, r, Rgba::hex(look.c(look.pal.accent), 1.0));
+        let t = look.c(look.pal.on_accent);
         c.text("A", x as i32, y as i32, s as i32 + 1, s as i32 + 1, (s * 0.72) as i32, 800, "Segoe UI", Rgba::hex(t, 1.0), false);
     } else {
         c.stroke_rrect(x, y, s, s, r, (1.1 * scale).max(1.0), Rgba::hex(fg(light), 0.5));
@@ -164,27 +213,25 @@ fn draw_keycap(c: &mut Canvas, x: f32, y: f32, s: f32, on: bool, light: bool, sc
 // Caps Lock popup and badge drawings
 
 /// The on-screen popup shown when Caps Lock changes.
-pub fn draw_popup(scale: f32, on: bool, light: bool) -> Canvas {
+pub fn draw_popup(scale: f32, on: bool, look: &Look) -> Canvas {
     let w = (300.0 * scale).round() as i32;
     let h = (72.0 * scale).round() as i32;
     let (wf, hf) = (w as f32, h as f32);
     let mut c = Canvas::new(w, h);
-    let (bg, border, text, sub) = if light {
-        (0xfbf7f4, 0xf0c3a8, 0x1b1b1b, 0x6b5d53)
-    } else {
-        (0x17110d, 0xb8461a, 0xf6efe9, 0xb5a69b)
-    };
-    c.fill_rrect(0.0, 0.0, wf, hf, 12.0 * scale, Rgba::hex(bg, 0.97));
-    c.stroke_rrect(0.0, 0.0, wf, hf, 12.0 * scale, scale.max(1.0), Rgba::hex(border, 0.9));
+    let p = &look.pal;
+    let (bg, border, text, sub) = (look.c(p.bg), look.c(p.frame), look.c(p.text), look.c(p.sub));
+    let accent = look.c(p.accent);
+    let rr = 12.0 * scale * look.round;
+    c.fill_rrect(0.0, 0.0, wf, hf, rr, Rgba::hex(bg, look.bg_alpha));
+    c.stroke_rrect(0.0, 0.0, wf, hf, rr, scale.max(1.0), Rgba::hex(border, 0.9));
     let k = 44.0 * scale;
     let kx = 14.0 * scale;
     let ky = (hf - k) * 0.5;
     if on {
-        c.fill_rrect(kx, ky, k, k, 9.0 * scale, Rgba::hex(accent(light), 1.0));
-        let ktext = ON_ACCENT;
-        c.text("A", kx as i32, ky as i32, k as i32, k as i32, (28.0 * scale) as i32, 800, "Segoe UI", Rgba::hex(ktext, 1.0), false);
+        c.fill_rrect(kx, ky, k, k, 9.0 * scale * look.round, Rgba::hex(accent, 1.0));
+        c.text("A", kx as i32, ky as i32, k as i32, k as i32, (28.0 * scale) as i32, 800, "Segoe UI", Rgba::hex(look.c(p.on_accent), 1.0), false);
     } else {
-        c.stroke_rrect(kx, ky, k, k, 9.0 * scale, (1.5 * scale).max(1.0), Rgba::hex(text, 0.45));
+        c.stroke_rrect(kx, ky, k, k, 9.0 * scale * look.round, (1.5 * scale).max(1.0), Rgba::hex(text, 0.45));
         c.text("a", kx as i32, ky as i32, k as i32, k as i32, (26.0 * scale) as i32, 600, "Segoe UI", Rgba::hex(text, 0.6), false);
     }
     let tx = (72.0 * scale) as i32;
@@ -194,8 +241,8 @@ pub fn draw_popup(scale: f32, on: bool, light: bool) -> Canvas {
     c.text(line2, tx, (37.0 * scale) as i32, tw, (22.0 * scale) as i32, (13.0 * scale) as i32, 400, "Segoe UI", Rgba::hex(sub, 1.0), true);
     let lx = wf - 30.0 * scale;
     if on {
-        c.fill_circle(lx, hf * 0.5, 9.0 * scale, Rgba::hex(accent(light), 0.25));
-        c.fill_circle(lx, hf * 0.5, 5.5 * scale, Rgba::hex(accent(light), 1.0));
+        c.fill_circle(lx, hf * 0.5, 9.0 * scale, Rgba::hex(accent, 0.25));
+        c.fill_circle(lx, hf * 0.5, 5.5 * scale, Rgba::hex(accent, 1.0));
     } else {
         c.fill_circle(lx, hf * 0.5, 5.5 * scale, Rgba::hex(text, 0.25));
     }
@@ -203,12 +250,12 @@ pub fn draw_popup(scale: f32, on: bool, light: bool) -> Canvas {
 }
 
 /// The small badge that stays on screen while Caps Lock is on.
-pub fn draw_badge(scale: f32, light: bool) -> Canvas {
+pub fn draw_badge(scale: f32, look: &Look) -> Canvas {
     let s = (40.0 * scale).round() as i32;
     let sf = s as f32;
     let mut c = Canvas::new(s, s);
-    c.fill_rrect(0.0, 0.0, sf, sf, 10.0 * scale, Rgba::hex(accent(light), 0.92));
-    let ktext = ON_ACCENT;
+    c.fill_rrect(0.0, 0.0, sf, sf, 10.0 * scale * look.round, Rgba::hex(look.c(look.pal.accent), 0.92));
+    let ktext = look.c(look.pal.on_accent);
     c.text("A", 0, (-2.0 * scale) as i32, s, s, (24.0 * scale) as i32, 800, "Segoe UI", Rgba::hex(ktext, 1.0), false);
     c.fill_rrect(sf * 0.3, sf * 0.78, sf * 0.4, (2.5 * scale).max(1.5), 1.5 * scale, Rgba::hex(ktext, 0.85));
     c
@@ -219,6 +266,7 @@ pub fn draw_badge(scale: f32, light: bool) -> Canvas {
 
 #[derive(Clone)]
 pub struct TaskbarGeo {
+    hwnd: HWND,
     bar: RECT,
     notify: Option<RECT>,
     monitor: RECT,
@@ -254,7 +302,7 @@ fn geo_of(tb: HWND, primary: bool) -> Option<TaskbarGeo> {
         let (monitor, work, device) = monitor_info(mon);
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        Some(TaskbarGeo { bar, notify, monitor, work, scale: dx.max(96) as f32 / 96.0, device, primary })
+        Some(TaskbarGeo { hwnd: tb, bar, notify, monitor, work, scale: dx.max(96) as f32 / 96.0, device, primary })
     }
 }
 
@@ -363,7 +411,8 @@ fn strip_items(devices: &[BtDevice], settings: &Settings, caps_on: bool) -> Vec<
 }
 
 /// Draws the taskbar readout at the taskbar's height.
-pub fn draw_strip(items: &[StripItem], height: i32, sc: f32, low_level: u8, hover: bool, light: bool) -> Canvas {
+pub fn draw_strip(items: &[StripItem], height: i32, sc: f32, low_level: u8, hover: bool, look: &Look, show_pct: bool) -> Canvas {
+    let light = look.light;
     let text_px = (12.5 * sc).round() as i32;
     let glyph_px = (14.0 * sc).round() as i32;
     let glyph_w = (16.0 * sc).round() as i32;
@@ -374,11 +423,18 @@ pub fn draw_strip(items: &[StripItem], height: i32, sc: f32, low_level: u8, hove
     let item_gap = (12.0 * sc).round() as i32;
     let pad = (8.0 * sc).round() as i32;
     let label = |it: &StripItem| match it {
-        StripItem::Device { pct, .. } => format!("{pct}%"),
+        StripItem::Device { pct, .. } if show_pct => format!("{pct}%"),
+        StripItem::Device { .. } => String::new(),
         StripItem::Idle => "\u{2013}".to_string(),
         StripItem::Caps { .. } => String::new(),
     };
-    let text_ws: Vec<i32> = items.iter().map(|it| canvas::measure(&label(it), text_px, 400, "Segoe UI") + 2).collect();
+    let text_ws: Vec<i32> = items
+        .iter()
+        .map(|it| {
+            let l = label(it);
+            if l.is_empty() { -gap } else { canvas::measure(&l, text_px, 400, "Segoe UI") + 2 }
+        })
+        .collect();
     let item_w = |i: usize, it: &StripItem| match it {
         StripItem::Device { .. } => glyph_w + gap + batt_w.ceil() as i32 + gap + text_ws[i],
         StripItem::Idle => batt_w.ceil() as i32 + gap + text_ws[i],
@@ -406,11 +462,13 @@ pub fn draw_strip(items: &[StripItem], height: i32, sc: f32, low_level: u8, hove
         }
         match it {
             StripItem::Device { kind, pct } => {
-                draw_glyph(&mut c, *kind, x, 0, glyph_w, height, glyph_px, Rgba::hex(gold(light), 1.0));
+                draw_glyph(&mut c, *kind, x, 0, glyph_w, height, glyph_px, Rgba::hex(look.glyph, 1.0));
                 x += glyph_w + gap;
                 c.battery(x as f32, cy - batt_h / 2.0, batt_w, batt_h, Some(*pct), Rgba::hex(0xd9cdc4, 0.95).min_light(light), Rgba::hex(fill_color(*pct, low_level, light), 1.0), sc);
                 x += batt_w.ceil() as i32 + gap;
-                c.text(&label(it), x, 0, text_ws[i], height, text_px, 400, "Segoe UI", Rgba::hex(pct_color(*pct, low_level, light), 1.0), true);
+                if text_ws[i] > 0 {
+                    c.text(&label(it), x, 0, text_ws[i], height, text_px, 400, "Segoe UI", Rgba::hex(pct_color(*pct, low_level, light), 1.0), true);
+                }
                 x += text_ws[i];
             }
             StripItem::Idle => {
@@ -420,7 +478,7 @@ pub fn draw_strip(items: &[StripItem], height: i32, sc: f32, low_level: u8, hove
                 x += text_ws[i];
             }
             StripItem::Caps { on } => {
-                draw_keycap(&mut c, x as f32, cy - key / 2.0, key, *on, light, sc);
+                draw_keycap(&mut c, x as f32, cy - key / 2.0, key, *on, look, sc);
                 x += key as i32;
             }
         }
@@ -438,9 +496,44 @@ impl LightOutline for Rgba {
     }
 }
 
+/// Left edge of the readout on a taskbar spanning `bar_left..bar_right` (screen pixels).
+///
+/// `notify_left` is the left edge of the clock / notification area when known; extra screens
+/// have none, so their clock width is estimated. `offset_permille` (0..=1000) is used for
+/// the custom position: 0 = left end, 1000 = right end.
+#[allow(clippy::too_many_arguments)]
+pub fn place_strip(pos: StripPos, offset_permille: u16, bar_left: i32, bar_right: i32, notify_left: Option<i32>, primary: bool, width: i32, sc: f32) -> i32 {
+    let margin = (6.0 * sc).round() as i32;
+    let min_x = bar_left;
+    let max_x = (bar_right - width).max(bar_left);
+    let x = match (pos, notify_left) {
+        (StripPos::NearTray, Some(n)) if n > bar_left + width => n - width - margin,
+        (StripPos::NearTray, _) => bar_right - width - (if primary { 330.0 } else { 140.0 } * sc) as i32,
+        (StripPos::Left, _) => bar_left + (12.0 * sc) as i32,
+        (StripPos::Custom, _) => {
+            let span = i64::from(max_x - min_x);
+            let off = i64::from(offset_permille.min(1000));
+            // i64 so a very wide multi-screen span can't overflow the multiplication.
+            min_x + i32::try_from(span * off / 1000).unwrap_or(0)
+        }
+    };
+    x.clamp(min_x, max_x)
+}
+
+/// The inverse of the custom position: where along the taskbar `x` is, 0..=1000.
+pub fn offset_of(x: i32, bar_left: i32, bar_right: i32, width: i32) -> u16 {
+    let span = i64::from((bar_right - width - bar_left).max(1));
+    let rel = i64::from(x - bar_left).clamp(0, span);
+    u16::try_from(rel * 1000 / span).unwrap_or(1000).min(1000)
+}
+
 fn update_strip(t: &mut Tray) {
-    let settings = shared().settings.lock().unwrap().clone();
-    let devices = shared().devices.lock().unwrap().clone();
+    // Mid-drag the readout follows the mouse, not the settings.
+    if t.drag.as_ref().is_some_and(|d| d.moved) {
+        return;
+    }
+    let settings = shared().settings.locked().clone();
+    let devices = shared().devices.locked().clone();
     let caps_on = shared().caps_on.load(Ordering::SeqCst);
     let geo = if settings.taskbar_strip { chosen_taskbar(&settings) } else { None };
     let Some(geo) = geo.filter(|g| g.bar.right - g.bar.left > g.bar.bottom - g.bar.top) else {
@@ -449,49 +542,55 @@ fn update_strip(t: &mut Tray) {
             hide_overlay(&mut t.card);
         }
         t.strip_sig.clear();
+        t.bar_hwnd = HWND::default();
         return;
     };
-    // Taskbar auto-hidden or a full-screen app in front: get out of the way.
+    t.bar_hwnd = geo.hwnd;
+    t.last_bar = geo.bar;
+    // An auto-hidden taskbar slides off the screen edge, leaving a sliver of a pixel or two.
+    // The readout rides along with it (see the follow timer) and only disappears once the
+    // taskbar is essentially gone, or when a full-screen app is in front.
     let bar_h = geo.bar.bottom - geo.bar.top;
     let visible_h = geo.bar.bottom.min(geo.monitor.bottom) - geo.bar.top.max(geo.monitor.top);
-    if visible_h < bar_h / 2 || fullscreen_app_on(&geo.monitor) {
+    if visible_h < (6.0 * geo.scale) as i32 || fullscreen_app_on(&geo.monitor) {
         hide_overlay(&mut t.strip);
         hide_overlay(&mut t.card);
         t.strip_sig.clear();
         return;
     }
-    let light = settings::system_light_theme();
+    let look = Look::taskbar(&settings);
     let items = strip_items(&devices, &settings, caps_on);
+    // Everything that changes the picture or the horizontal place, but not the vertical
+    // slide of an auto-hiding taskbar (that only moves the window).
     let sig = format!(
-        "{:?}|{:?}|{:?}|{}|{}|{:?}|{}|{}",
+        "{:?}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}",
         items,
-        (geo.bar.left, geo.bar.top, geo.bar.right, geo.bar.bottom),
+        (geo.bar.left, geo.bar.right, bar_h),
         geo.notify.map(|r| r.left),
         t.strip_hover,
-        light,
+        look.light,
         settings.strip_pos,
+        settings.strip_offset_permille,
         settings.low_battery_level,
         geo.scale,
+        settings.strip_show_pct,
+        look.glyph,
+        settings.rounded,
     );
     if sig == t.strip_sig && t.strip.visible {
+        let flags = if geo.bar.top == t.strip.y { SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE } else { SWP_NOSIZE | SWP_NOACTIVATE };
+        t.strip.y = geo.bar.top;
         unsafe {
-            let _ = SetWindowPos(t.strip.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = SetWindowPos(t.strip.hwnd, HWND_TOPMOST, t.strip.x, t.strip.y, 0, 0, flags);
         }
         return;
     }
     t.strip_sig = sig;
 
     let sc = geo.scale;
-    let c = draw_strip(&items, bar_h, sc, settings.low_battery_level, t.strip_hover, light);
+    let c = draw_strip(&items, bar_h, sc, settings.low_battery_level, t.strip_hover, &look, settings.strip_show_pct);
     let width = c.w;
-    let margin = (6.0 * sc).round() as i32;
-    let sx = match (settings.strip_pos, geo.notify) {
-        (StripPos::NearTray, Some(n)) if n.left > geo.bar.left + width => n.left - width - margin,
-        // Extra screens have no notification area; their clock sits at the right end
-        // (width estimated).
-        (StripPos::NearTray, _) => geo.bar.right - width - (if geo.primary { 330.0 } else { 140.0 } * sc) as i32,
-        (StripPos::Left, _) => geo.bar.left + (12.0 * sc) as i32,
-    };
+    let sx = place_strip(settings.strip_pos, settings.strip_offset_permille, geo.bar.left, geo.bar.right, geo.notify.map(|n| n.left), geo.primary, width, sc);
     t.strip.pixels = c.bgra_premul();
     t.strip.w = width;
     t.strip.h = bar_h;
@@ -503,6 +602,48 @@ fn update_strip(t: &mut Tray) {
     }
     if t.card.visible && !t.card_is_alert {
         show_card(t, None);
+    }
+}
+
+/// True when the taskbar is set to hide automatically.
+fn taskbar_autohide() -> bool {
+    const ABS_AUTOHIDE_FLAG: usize = 0x1;
+    let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
+    // SAFETY: `abd` is a correctly sized, initialised APPBARDATA that lives across the call.
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
+    state & ABS_AUTOHIDE_FLAG != 0
+}
+
+/// Starts or stops the fast follow timer depending on the auto-hide setting.
+fn sync_follow_timer(t: &mut Tray) {
+    let want = taskbar_autohide();
+    if want == t.follow_on {
+        return;
+    }
+    t.follow_on = want;
+    // SAFETY: `t.hwnd` is our own message window, alive for the thread's lifetime.
+    unsafe {
+        if want {
+            SetTimer(t.hwnd, TIMER_FOLLOW, FOLLOW_MS, None);
+        } else {
+            let _ = KillTimer(t.hwnd, TIMER_FOLLOW);
+        }
+    }
+}
+
+/// Follow timer: a cheap rectangle check; the readout is only touched when the taskbar moved.
+fn follow_taskbar(t: &mut Tray) {
+    if t.bar_hwnd.0.is_null() {
+        return;
+    }
+    let mut r = RECT::default();
+    // SAFETY: plain query on a window handle; a stale handle just fails.
+    if unsafe { GetWindowRect(t.bar_hwnd, &mut r) }.is_err() {
+        t.bar_hwnd = HWND::default();
+        return;
+    }
+    if r != t.last_bar {
+        update_strip(t);
     }
 }
 
@@ -523,13 +664,14 @@ pub struct CardRow {
     pub rest: String,
 }
 
-fn device_row(d: &BtDevice, low_level: u8, light: bool) -> CardRow {
+fn device_row(d: &BtDevice, low_level: u8, look: &Look) -> CardRow {
+    let light = look.light;
     let p = d.battery.unwrap_or(0);
     let pcol = pct_color(p, low_level, light);
     let state = if d.charging { "Charging" } else { "Connected" };
     CardRow {
         icon: CardIcon::Device(d.kind),
-        icon_color: if p <= low_level { pcol } else { gold(light) },
+        icon_color: if p <= low_level { pcol } else { look.c(look.pal.accent_text) },
         title: d.name.clone(),
         lead: Some((format!("{p}%"), pcol)),
         rest: format!(" \u{00B7} {state} \u{00B7} {}", d.link.label()),
@@ -537,7 +679,8 @@ fn device_row(d: &BtDevice, low_level: u8, light: bool) -> CardRow {
 }
 
 /// The hover card: one row per device ("8% · Connected · 2.4 GHz"), plus Caps Lock.
-pub fn draw_card(rows: &[CardRow], scale: f32, warn: bool, light: bool) -> Canvas {
+pub fn draw_card(rows: &[CardRow], scale: f32, warn: bool, look: &Look) -> Canvas {
+    let light = look.light;
     let sc = scale;
     let name_px = (15.0 * sc).round() as i32;
     let sub_px = (13.0 * sc).round() as i32;
@@ -553,16 +696,16 @@ pub fn draw_card(rows: &[CardRow], scale: f32, warn: bool, light: bool) -> Canva
     let w = (text_x + content_w + (18.0 * sc) as i32).clamp((200.0 * sc) as i32, (420.0 * sc) as i32);
     let h = row_h * rows.len().max(1) as i32 + (8.0 * sc) as i32;
     let mut c = Canvas::new(w, h);
-    let (bg, border) = match (warn, light) {
-        (true, false) => (Rgba::hex(0x24170f, 0.97), Rgba::hex(0xfe5000, 1.0)),
-        (true, true) => (Rgba::hex(0xfff1e8, 0.98), Rgba::hex(0xfe5000, 1.0)),
-        (false, false) => (Rgba::hex(0x17110d, 0.97), Rgba::hex(0x5a3420, 1.0)),
-        (false, true) => (Rgba::hex(0xfbf7f4, 0.98), Rgba::hex(0xecd3c3, 1.0)),
+    let p = &look.pal;
+    let (bg, border) = if warn {
+        (Rgba::hex(look.c(p.bg.mix(p.accent, 0.06)), look.bg_alpha), Rgba::hex(look.c(p.accent), 1.0))
+    } else {
+        (Rgba::hex(look.c(p.bg), look.bg_alpha), Rgba::hex(look.c(p.frame), 1.0))
     };
-    let r = 8.0 * sc;
+    let r = 8.0 * sc * look.round;
     c.fill_rrect(0.0, 0.0, w as f32, h as f32, r, bg);
     c.stroke_rrect(0.0, 0.0, w as f32, h as f32, r, (1.5 * sc).max(1.0), border);
-    let sub_col = if light { 0x6b5d53 } else { 0xd9cdc4 };
+    let sub_col = look.c(p.sub);
     for (i, row) in rows.iter().enumerate() {
         let top = (4.0 * sc) as i32 + row_h * i as i32;
         let gx = (12.0 * sc) as i32;
@@ -571,7 +714,7 @@ pub fn draw_card(rows: &[CardRow], scale: f32, warn: bool, light: bool) -> Canva
             CardIcon::Device(kind) => draw_glyph(&mut c, kind, gx, top, gw, row_h, (22.0 * sc) as i32, Rgba::hex(row.icon_color, 1.0)),
             CardIcon::Keycap(on) => {
                 let k = 22.0 * sc;
-                draw_keycap(&mut c, gx as f32 + (gw as f32 - k) / 2.0, top as f32 + (row_h as f32 - k) / 2.0, k, on, light, sc)
+                draw_keycap(&mut c, gx as f32 + (gw as f32 - k) / 2.0, top as f32 + (row_h as f32 - k) / 2.0, k, on, look, sc)
             }
         }
         let avail = w - text_x - (12.0 * sc) as i32;
@@ -591,20 +734,21 @@ pub fn draw_card(rows: &[CardRow], scale: f32, warn: bool, light: bool) -> Canva
 
 /// Shows the card above the readout: all devices, or just `only` (low-battery alert).
 fn show_card(t: &mut Tray, only: Option<&BtDevice>) {
-    let settings = shared().settings.lock().unwrap().clone();
-    let devices = shared().devices.lock().unwrap().clone();
+    let settings = shared().settings.locked().clone();
+    let devices = shared().devices.locked().clone();
     let caps_on = shared().caps_on.load(Ordering::SeqCst);
-    let light = settings::system_light_theme();
+    let look = Look::overlay(&settings);
+    let light = look.light;
     let low = settings.low_battery_level;
     let mut rows: Vec<CardRow> = match only {
-        Some(d) => vec![device_row(d, low, light)],
-        None => strip_devices(&devices).into_iter().map(|d| device_row(d, low, light)).collect(),
+        Some(d) => vec![device_row(d, low, &look)],
+        None => strip_devices(&devices).into_iter().map(|d| device_row(d, low, &look)).collect(),
     };
     if only.is_none() {
         if rows.is_empty() {
             rows.push(CardRow {
                 icon: CardIcon::Device(DeviceKind::Other),
-                icon_color: if light { 0x6b5d53 } else { 0xb5a69b },
+                icon_color: look.c(look.pal.sub),
                 title: "No devices connected".into(),
                 lead: None,
                 rest: "Click to open Battery Buddy".into(),
@@ -615,15 +759,16 @@ fn show_card(t: &mut Tray, only: Option<&BtDevice>) {
                 icon: CardIcon::Keycap(caps_on),
                 icon_color: 0,
                 title: "Caps Lock".into(),
-                lead: caps_on.then(|| ("On".to_string(), accent_text(light))),
+                lead: caps_on.then(|| ("On".to_string(), look.c(look.pal.accent_text))),
                 rest: if caps_on { " \u{00B7} typing in capitals".into() } else { "Off".into() },
             });
         }
     }
     let warn = only.is_some() || strip_devices(&devices).iter().any(|d| d.battery.is_some_and(|p| p <= low));
     let geo = chosen_taskbar(&settings);
-    let scale = geo.as_ref().map_or(1.0, |g| g.scale);
-    let c = draw_card(&rows, scale, warn, light);
+    let scale = geo.as_ref().map_or(1.0, |g| g.scale) * settings.popup_scale.factor();
+    let _ = light;
+    let c = draw_card(&rows, scale, warn, &look);
     let m = (8.0 * scale) as i32;
     let (x, y) = match (&geo, t.strip.visible) {
         (Some(g), true) => {
@@ -653,10 +798,10 @@ fn show_card(t: &mut Tray, only: Option<&BtDevice>) {
 // Refresh
 
 fn refresh_all(t: &mut Tray) {
-    let settings = shared().settings.lock().unwrap().clone();
-    let devices = shared().devices.lock().unwrap().clone();
-    let light = settings::system_light_theme();
-    refresh_caps(t, &settings, light);
+    let settings = shared().settings.locked().clone();
+    let devices = shared().devices.locked().clone();
+    refresh_caps(t, &settings);
+    sync_follow_timer(t);
     t.strip_sig.clear();
     update_strip(t);
 
@@ -679,10 +824,10 @@ fn refresh_all(t: &mut Tray) {
     }
 }
 
-fn refresh_caps(t: &mut Tray, settings: &Settings, light: bool) {
+fn refresh_caps(t: &mut Tray, settings: &Settings) {
     let on = shared().caps_on.load(Ordering::SeqCst);
     if settings.caps_badge && on {
-        show_badge(t, settings, light);
+        show_badge(t, settings);
     } else {
         hide_overlay(&mut t.badge);
     }
@@ -760,11 +905,12 @@ fn hide_overlay(o: &mut Overlay) {
 }
 
 fn show_popup(t: &mut Tray, on: bool) {
-    let settings = shared().settings.lock().unwrap().clone();
-    let light = settings::system_light_theme();
-    let (work, scale) = work_area_at_cursor();
-    let c = draw_popup(scale, on, light);
-    let margin = (56.0 * scale) as i32;
+    let settings = shared().settings.locked().clone();
+    let look = Look::overlay(&settings);
+    let (work, dpi) = work_area_at_cursor();
+    let scale = fit_overlay_scale(dpi * settings.popup_scale.factor(), 300.0, work.right - work.left);
+    let c = draw_popup(scale, on, &look);
+    let margin = (56.0 * dpi) as i32;
     let x = work.left + (work.right - work.left - c.w) / 2;
     let y = match settings.popup_pos {
         PopupPos::Bottom => work.bottom - c.h - margin,
@@ -808,14 +954,22 @@ fn animate_popup(t: &mut Tray) {
     push_overlay(&mut t.popup, (alpha.clamp(0.0, 1.0) * 255.0) as u8);
 }
 
+/// Largest scale at which something `base_w` wide still fits in 90 % of the screen width.
+pub fn fit_overlay_scale(wanted: f32, base_w: f32, screen_w: i32) -> f32 {
+    let max = (screen_w.max(1) as f32 * 0.9) / base_w;
+    wanted.min(max).max(0.5)
+}
+
 /// The badge sits in a corner of the screen chosen for the taskbar readout.
-fn show_badge(t: &mut Tray, settings: &Settings, light: bool) {
-    let (work, scale) = match chosen_taskbar(settings) {
+fn show_badge(t: &mut Tray, settings: &Settings) {
+    let (work, dpi) = match chosen_taskbar(settings) {
         Some(g) => (g.work, g.scale),
         None => primary_work_area(),
     };
-    let c = draw_badge(scale, light);
-    let m = (16.0 * scale) as i32;
+    let look = Look::overlay(settings);
+    let scale = fit_overlay_scale(dpi * settings.popup_scale.factor(), 40.0, work.right - work.left);
+    let c = draw_badge(scale, &look);
+    let m = (16.0 * dpi) as i32;
     let (x, y) = match settings.badge_corner {
         Corner::TopLeft => (work.left + m, work.top + m),
         Corner::TopRight => (work.right - c.w - m, work.top + m),
@@ -838,11 +992,11 @@ fn poll_caps(t: &mut Tray) {
     let first = t.caps_prev.is_none();
     t.caps_prev = Some(on);
     shared().caps_on.store(on, Ordering::SeqCst);
-    let settings = shared().settings.lock().unwrap().clone();
+    let settings = shared().settings.locked().clone();
     if !first && settings.caps_popup && (on || settings.caps_popup_when_off) {
         show_popup(t, on);
     }
-    refresh_caps(t, &settings, settings::system_light_theme());
+    refresh_caps(t, &settings);
     update_strip(t);
     if t.card.visible && !t.card_is_alert {
         show_card(t, None);
@@ -918,10 +1072,36 @@ pub fn toggle_panel(force_show: bool) {
         if !force_show && shared::now_ms().saturating_sub(s.panel_hidden_at_ms.load(Ordering::SeqCst)) < 350 {
             return;
         }
-        let mut r = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut r);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let settings = s.settings.lock().unwrap().clone();
+        s.panel_visible.store(true, Ordering::SeqCst);
+        place_panel(hwnd, anchor);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    with_tray(|t| {
+        t.card_is_alert = false;
+        hide_overlay(&mut t.card);
+    });
+    shared::request_scan();
+    shared::repaint();
+}
+
+/// Panel size for a screen: (width, height, zoom). `dpi` is the screen's scale factor,
+/// `avail_*` the usable screen area in pixels. Auto mode shrinks the panel (never below
+/// 70 %) so all of it fits; a fixed size is kept but the window is cut to the screen and
+/// the panel scrolls.
+pub fn fit_panel(base_w: f32, base_h: f32, dpi: f32, avail_w: i32, avail_h: i32, auto: bool, user_zoom: f32) -> (i32, i32, f32) {
+    let (aw, ah) = (avail_w.max(100) as f32, avail_h.max(100) as f32);
+    let zoom = if auto { (ah / (base_h * dpi)).min(aw / (base_w * dpi)).clamp(0.7, 1.0) } else { user_zoom.clamp(0.7, 1.5) };
+    let w = (base_w * dpi * zoom).round().min(aw);
+    let h = (base_h * dpi * zoom).round().min(ah);
+    (w as i32, h as i32, zoom)
+}
+
+/// Sizes the panel for its screen and puts it above the readout (or the screen corner).
+fn place_panel(hwnd: HWND, anchor: Option<i32>) {
+    let s = shared();
+    // SAFETY: Win32 queries/moves on the panel window owned by this process.
+    unsafe {
+        let settings = s.settings.locked().clone();
         let geo = if anchor.is_some() { chosen_taskbar(&settings) } else { None };
         let (work, full, scale) = match &geo {
             Some(g) => (g.work, g.monitor, g.scale),
@@ -936,22 +1116,30 @@ pub fn toggle_panel(force_show: bool) {
             }
         };
         let m = (6.0 * scale) as i32;
+        let (w, h, zoom) = fit_panel(
+            crate::panel::PANEL_W,
+            crate::panel::PANEL_H,
+            scale,
+            work.right - work.left - 2 * m,
+            work.bottom - work.top - 2 * m,
+            settings.panel_scale_auto,
+            settings.panel_scale.factor(),
+        );
+        shared::set_panel_zoom(zoom);
         let x = match anchor {
             Some(ax) => (ax - m).clamp(work.left + m, (work.right - w - m).max(work.left + m)),
             None if work.left > full.left => work.left + m,
             None => work.right - w - m,
         };
         let y = if work.top > full.top { work.top + m } else { work.bottom - h - m };
-        s.panel_visible.store(true, Ordering::SeqCst);
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
-        let _ = SetForegroundWindow(hwnd);
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
     }
-    with_tray(|t| {
-        t.card_is_alert = false;
-        hide_overlay(&mut t.card);
-    });
-    shared::request_scan();
     shared::repaint();
+}
+
+/// Asks the taskbar thread to re-size and re-place the open panel.
+pub fn post_place_panel() {
+    post(WM_APP_PLACE_PANEL);
 }
 
 fn post(msg: u32) {
@@ -984,7 +1172,7 @@ pub fn exit_app() {
 }
 
 fn show_menu(hwnd: HWND) {
-    let st = shared().settings.lock().unwrap().clone();
+    let st = shared().settings.locked().clone();
     let screens = screen_choices();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -1014,7 +1202,7 @@ fn show_menu(hwnd: HWND) {
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         let change = |f: &dyn Fn(&mut Settings)| {
-            let mut s = shared().settings.lock().unwrap();
+            let mut s = shared().settings.locked();
             f(&mut s);
             s.save();
         };
@@ -1050,6 +1238,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             toggle_panel(true);
             LRESULT(0)
         }
+        WM_APP_PLACE_PANEL => {
+            let s = shared();
+            let h = s.panel_hwnd.load(Ordering::SeqCst);
+            if h != 0 && s.panel_visible.load(Ordering::SeqCst) {
+                let anchor = with_tray(|t| t.strip.visible.then_some(t.strip.x)).flatten();
+                place_panel(HWND(h as *mut _), anchor);
+            }
+            LRESULT(0)
+        }
         WM_APP_PREVIEW => {
             with_tray(|t| {
                 let on = shared().caps_on.load(Ordering::SeqCst);
@@ -1067,10 +1264,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         if t.tick % 5 == 0 {
                             update_strip(t);
                         }
+                        if t.tick % 10 == 0 {
+                            sync_follow_timer(t);
+                        }
                     });
                 }
                 TIMER_POPUP => {
                     with_tray(animate_popup);
+                }
+                TIMER_FOLLOW => {
+                    with_tray(follow_taskbar);
                 }
                 TIMER_ALERT => {
                     with_tray(|t| {
@@ -1132,6 +1335,51 @@ extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
 
 extern "system" fn strip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_LBUTTONDOWN => {
+            with_tray(|t| {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                let settings = shared().settings.locked().clone();
+                if let Some(g) = chosen_taskbar(&settings) {
+                    t.drag = Some(Drag {
+                        cursor0: pt.x,
+                        x0: t.strip.x,
+                        min_x: g.bar.left,
+                        max_x: (g.bar.right - t.strip.w).max(g.bar.left),
+                        threshold: (5.0 * g.scale) as i32,
+                        moved: false,
+                    });
+                }
+            });
+            unsafe {
+                SetCapture(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE if with_tray(|t| t.drag.is_some()).unwrap_or(false) => {
+            with_tray(|t| {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                let Some(d) = t.drag.as_mut() else { return };
+                let dx = pt.x - d.cursor0;
+                if !d.moved && dx.abs() >= d.threshold {
+                    d.moved = true;
+                    hide_overlay(&mut t.card);
+                }
+                if d.moved {
+                    let nx = (d.x0 + dx).clamp(d.min_x, d.max_x);
+                    t.strip.x = nx;
+                    unsafe {
+                        let _ = SetWindowPos(t.strip.hwnd, HWND_TOPMOST, nx, t.strip.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             with_tray(|t| {
                 if !t.strip_hover {
@@ -1160,11 +1408,21 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            with_tray(|t| {
-                t.card_is_alert = false;
-                hide_overlay(&mut t.card);
-            });
-            toggle_panel(false);
+            let dragged = with_tray(finish_drag).unwrap_or(false);
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if !dragged {
+                with_tray(|t| {
+                    t.card_is_alert = false;
+                    hide_overlay(&mut t.card);
+                });
+                toggle_panel(false);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            with_tray(finish_drag);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -1178,6 +1436,27 @@ extern "system" fn strip_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+/// Ends a drag of the readout. Returns true when it was moved (then the spot is saved as the
+/// custom position); false for a plain click.
+fn finish_drag(t: &mut Tray) -> bool {
+    let Some(d) = t.drag.take() else { return false };
+    if !d.moved {
+        return false;
+    }
+    let settings = shared().settings.locked().clone();
+    if let Some(g) = chosen_taskbar(&settings) {
+        let offset = offset_of(t.strip.x, g.bar.left, g.bar.right, t.strip.w);
+        let mut st = shared().settings.locked();
+        st.strip_pos = StripPos::Custom;
+        st.strip_offset_permille = offset;
+        st.save();
+    }
+    t.strip_sig.clear();
+    update_strip(t);
+    shared::repaint();
+    true
 }
 
 /// Starts the taskbar thread. Call after the panel window exists.
@@ -1228,6 +1507,10 @@ pub fn start() {
                 strip_hover: false,
                 strip_sig: String::new(),
                 tick: 0,
+                bar_hwnd: HWND::default(),
+                last_bar: RECT::default(),
+                follow_on: false,
+                drag: None,
             };
             TRAY.with(|t| *t.borrow_mut() = Some(tray));
             shared().tray_hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
@@ -1264,17 +1547,90 @@ pub fn render_samples(dir: &std::path::Path) {
     };
     let demo = crate::bluetooth::demo_devices();
     let devs: Vec<&BtDevice> = demo.iter().filter(|d| d.connected).collect();
+    let settings = shared().settings.locked().clone();
     for light in [false, true] {
         let t = if light { "light" } else { "dark" };
-        save(&format!("popup_{t}_on.png"), &draw_popup(1.5, true, light));
-        save(&format!("popup_{t}_off.png"), &draw_popup(1.5, false, light));
-        save(&format!("badge_{t}.png"), &draw_badge(1.5, light));
-        let mut rows: Vec<CardRow> = devs.iter().map(|d| device_row(d, 20, light)).collect();
-        rows.push(CardRow { icon: CardIcon::Keycap(true), icon_color: 0, title: "Caps Lock".into(), lead: Some(("On".into(), accent(light))), rest: " \u{00B7} typing in capitals".into() });
-        save(&format!("card_{t}_all.png"), &draw_card(&rows, 1.5, true, light));
+        let look = Look::build(&settings, light);
+        save(&format!("popup_{t}_on.png"), &draw_popup(1.5, true, &look));
+        save(&format!("popup_{t}_off.png"), &draw_popup(1.5, false, &look));
+        save(&format!("badge_{t}.png"), &draw_badge(1.5, &look));
+        let mut rows: Vec<CardRow> = devs.iter().map(|d| device_row(d, 20, &look)).collect();
+        rows.push(CardRow { icon: CardIcon::Keycap(true), icon_color: 0, title: "Caps Lock".into(), lead: Some(("On".into(), look.c(look.pal.accent_text))), rest: " \u{00B7} typing in capitals".into() });
+        save(&format!("card_{t}_all.png"), &draw_card(&rows, 1.5, true, &look));
         let mut items: Vec<StripItem> = devs.iter().map(|d| StripItem::Device { kind: d.kind, pct: d.battery.unwrap_or(0) }).collect();
         items.push(StripItem::Caps { on: true });
-        save(&format!("strip_{t}.png"), &draw_strip(&items, 72, 1.5, 20, false, light));
-        save(&format!("strip_{t}_idle.png"), &draw_strip(&[StripItem::Idle, StripItem::Caps { on: false }], 72, 1.5, 20, false, light));
+        save(&format!("strip_{t}.png"), &draw_strip(&items, 72, 1.5, 20, false, &look, true));
+        save(&format!("strip_{t}_idle.png"), &draw_strip(&[StripItem::Idle, StripItem::Caps { on: false }], 72, 1.5, 20, false, &look, true));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn near_clock_sits_left_of_the_tray() {
+        let x = place_strip(StripPos::NearTray, 0, 0, 1920, Some(1700), true, 100, 1.0);
+        assert_eq!(x, 1700 - 100 - 6);
+    }
+
+    #[test]
+    fn custom_ends_and_middle() {
+        assert_eq!(place_strip(StripPos::Custom, 0, 100, 1100, None, true, 200, 1.0), 100);
+        assert_eq!(place_strip(StripPos::Custom, 1000, 100, 1100, None, true, 200, 1.0), 900);
+        assert_eq!(place_strip(StripPos::Custom, 500, 100, 1100, None, true, 200, 1.0), 500);
+        assert_eq!(place_strip(StripPos::Custom, 9999, 100, 1100, None, true, 200, 1.0), 900, "offset is capped");
+    }
+
+    #[test]
+    fn readout_never_leaves_the_taskbar() {
+        for pos in StripPos::ALL {
+            for off in [0u16, 500, 1000] {
+                let x = place_strip(pos, off, -1920, 0, Some(-1910), false, 300, 2.0);
+                assert!((-1920..=-300).contains(&x), "{pos:?} {off} -> {x}");
+            }
+        }
+        // Readout wider than the taskbar: pinned to the left end.
+        assert_eq!(place_strip(StripPos::NearTray, 0, 0, 100, None, true, 400, 1.0), 0);
+    }
+
+    #[test]
+    fn offset_round_trip() {
+        for off in [0u16, 1, 250, 500, 999, 1000] {
+            let x = place_strip(StripPos::Custom, off, 0, 2560, None, true, 160, 1.5);
+            let back = offset_of(x, 0, 2560, 160);
+            assert!((i32::from(back) - i32::from(off)).abs() <= 1, "{off} -> {x} -> {back}");
+        }
+        assert_eq!(offset_of(-50, 0, 1000, 100), 0);
+        assert_eq!(offset_of(5000, 0, 1000, 100), 1000);
+        assert_eq!(offset_of(0, 0, 50, 100), 0, "no divide-by-zero when the readout is wider");
+    }
+
+    #[test]
+    fn panel_fits_small_screens_in_auto_mode() {
+        // 1366x768 at 100 %: work area ~ 1354 x 716.
+        let (w, h, z) = fit_panel(440.0, 660.0, 1.0, 1354, 716, true, 1.0);
+        assert!(h <= 716 && w <= 1354);
+        assert!((z - 1.0).abs() < 1e-6, "660 fits in 716");
+        let (_, h, z) = fit_panel(440.0, 660.0, 1.25, 1354, 700, true, 1.0);
+        assert!(h <= 700);
+        assert!(z < 1.0 && z >= 0.7);
+    }
+
+    #[test]
+    fn panel_user_scale_is_clamped_and_cut_to_screen() {
+        let (w, h, z) = fit_panel(440.0, 660.0, 1.0, 3000, 3000, false, 1.25);
+        assert_eq!((w, h), (550, 825));
+        assert!((z - 1.25).abs() < 1e-6);
+        let (_, h, z) = fit_panel(440.0, 660.0, 1.0, 3000, 500, false, 5.0);
+        assert_eq!(h, 500);
+        assert!((z - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn overlays_fit_narrow_screens() {
+        assert!((fit_overlay_scale(2.0, 300.0, 400) - 1.2).abs() < 1e-6);
+        assert!((fit_overlay_scale(1.0, 300.0, 1920) - 1.0).abs() < 1e-6);
+        assert!(fit_overlay_scale(1.0, 300.0, 0) >= 0.5);
     }
 }
